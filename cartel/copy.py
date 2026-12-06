@@ -49,9 +49,13 @@ def buy_minimum_met(quantity, book, price):
 
 
 def minimum_add_quantity(deficit, book, price):
-    # Retain only the confirmed marketable BUY dollar minimum.
-    minimum=1/price if price>0 else float('inf')
-    return max(deficit,math.ceil(minimum*100-1e-8)/100)
+    # Respect both the marketable BUY dollar floor and the exchange's share
+    # minimum. Keep this uplift separate from source_target_quantity so later
+    # additions continue to follow the trader's actual position size.
+    minimum_cash=1/price if price>0 else float('inf')
+    minimum_cash=math.ceil(minimum_cash*100-1e-8)/100
+    minimum_shares=max(0.,number(book.get('min_order_size',5)))
+    return max(deficit,minimum_cash,minimum_shares)
 
 
 def minimum_sale_quantity(desired, held, book):
@@ -2132,6 +2136,7 @@ RED='\033[38;5;196m'
 CYAN='\033[38;5;51m'
 GREY='\033[38;5;245m'
 DARK_GREY='\033[38;5;240m'
+WHITE='\033[97m'
 YELLOW='\033[38;5;226m'
 LIGHT_GREEN='\033[38;5;120m'
 BLUE='\033[38;5;75m'
@@ -2682,7 +2687,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.51',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.52',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
@@ -2810,7 +2815,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
             if closed_pnl is None:
                 closed_match=re.search(r'\bPnL ([+-]\d+(?:\.\d+)?)',action.get('text',''))
                 if closed_match:closed_pnl=float(closed_match.group(1))
-            kind_tint=GREEN if closed_pnl is not None and closed_pnl>0 else RED if closed_pnl is not None and closed_pnl<0 else GREY
+            kind_tint=GREEN if closed_pnl is not None and closed_pnl>0 else RED if closed_pnl is not None and closed_pnl<0 else WHITE
         if kind=='ENTRY_WAIT':kind_tint=YELLOW
         action_number=action.get('number')
         if kind in ('BUY','BUY_ADD','BUY_MARKET_FULL','BUY_MARKET_PARTIAL') and action.get('condition'):
@@ -2986,6 +2991,20 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         # between multiple configured traders.
         if len(c.get('traders') or [])<=1:
             action_sources=[]
+        inventory_sync_details=None
+        if kind=='INVENTORY_SYNC':
+            inventory_match=re.match(
+                r'^INVENTORY SYNC ([0-9]+(?:\.[0-9]+)?) → ([0-9]+(?:\.[0-9]+)?) tokens \| (.+)$',
+                text)
+            if inventory_match:
+                inventory_sync_details=(inventory_match.group(1),inventory_match.group(2))
+                market_title=inventory_match.group(3)
+                pos=next((item for item in reversed(history)
+                          if item.get('condition')==action.get('condition')
+                          and item.get('token')==action.get('token')),None)
+                if pos:
+                    market_url=polymarket_market_url(pos.get('event_key'),pos.get('slug'))
+                text=''
         if kind=='POSITION_SYNC':
             sync_match=re.match(r'^Exchange position closed; PnL ([+-]\d+(?:\.\d+)?); dust ([0-9]+(?:\.[0-9]+)?) \| (.+)$',text)
             if sync_match:
@@ -3061,6 +3080,10 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
             parts.extend([('Позиция закрыта | PNL ',GREY),
                 (f'{value:+.2f}',GREEN if value>0 else RED if value<0 else GREY),
                 (' пыль ',GREY),(dust,GREY),(' | ',GREY)])
+        elif kind=='INVENTORY_SYNC' and inventory_sync_details is not None:
+            old_quantity,new_quantity=inventory_sync_details
+            parts.extend([('INVENTORY SYNC ',GREY),(old_quantity,BLUE),
+                          (' → ',GREY),(new_quantity,BLUE),(' tokens ',GREY)])
         elif kind=='LIMIT_CANCELLED':
             order_id=action.get('order_id')
             remaining=action.get('remaining_quantity')
