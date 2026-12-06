@@ -2,3 +2,5 @@
 mode: service
 instance: 1
 interface_language: en
+# Mask trader names in terminal output while keeping profile links active.
+hide_traders: false

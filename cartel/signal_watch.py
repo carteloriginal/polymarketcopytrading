@@ -342,8 +342,9 @@ class SignalWatch:
                 skip_detail=(localize('максимальная цена')+': '
                     +f"{float(rejected['allowedMaxPrice']):.3f}; "
                     +localize('доступно')+': '
-                    +f"{float(rejected.get('availableAskDepth') or 0):.2f} "
-                    +localize('из')+f" {float(rejected.get('requiredTokens') or 0):.2f} "
+                    +f"{float(rejected.get('availableAskDepth') or 0):.2f}; "
+                    +localize('требуется')+': '
+                    +f"{float(rejected.get('requiredTokens') or 0):.2f} "
                     +localize('токенов'))
             self.bot.store.commit('ENTRY_WAIT',dict(event_key=event,reason=notice_key,
                 market_title=str(title or event)[:120],skip_reason=short_reason,
@@ -801,7 +802,8 @@ class SignalWatch:
                 target=float(execution_detail.get('target') or 0)
                 reason_text+=(' ('+localize('максимальная цена')+' '
                     +f"{float(execution_detail['max_price']):.3f}; "
-                    +f"{available:.2f} "+localize('из')+f" {target:.2f} "
+                    +localize('доступно')+f": {available:.2f}; "
+                    +localize('требуется')+f": {target:.2f} "
                     +localize('токенов')+')')
             if reason in ('event_no_action','event_manual_exit'):
                 self.record(signal,'already_seen',reason,quiet=True)

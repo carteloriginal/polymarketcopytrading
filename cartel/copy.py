@@ -88,6 +88,13 @@ def wallet_text(value):
     return str(value).lower()
 
 
+def display_trader_name(value, hidden=False):
+    """Return a display-only trader label, preserving a stable first initial."""
+    name=' '.join(str(value or '').split())
+    if not hidden or not name:return name
+    return name[0]+'*****'
+
+
 def normalize_excluded(state):
     state['excluded_sources']={wallet_text(w):dict(x,wallet=wallet_text(w))
         for w,x in state.get('excluded_sources',{}).items()}
@@ -101,12 +108,13 @@ def load_settings(path, license_config=None, *, standalone=False):
                           'limit_entry_price_offset_cents','limit_entry_market_move_cents',
                           'stale_entry_max_price_drop_cents'}
     local_language_setting={'interface_language'}
+    local_display_settings={'hide_traders'}
     mode=str(raw.get('mode','service')).strip().lower()
     if mode not in ('service','standalone') or standalone!=(mode=='standalone'):
         raise ValueError('Set mode to service or standalone and use the matching startup path')
     if standalone:
         allowed={'mode','instance','trader_wallet','trader_name','ratio',
-                 }|local_entry_settings|local_language_setting
+                 }|local_entry_settings|local_language_setting|local_display_settings
         unknown=set(raw)-allowed
         if unknown:raise ValueError('Unsupported standalone settings: '+', '.join(sorted(map(str,unknown))))
         instance_no=raw.get('instance',1)
@@ -125,7 +133,7 @@ def load_settings(path, license_config=None, *, standalone=False):
         }
         license_config=remote
     else:
-        unknown=set(raw)-({'mode','instance'}|local_entry_settings|local_language_setting)
+        unknown=set(raw)-({'mode','instance'}|local_entry_settings|local_language_setting|local_display_settings)
         if unknown:
             raise ValueError('Service mode YAML supports only mode and instance; remove: '+', '.join(sorted(map(str,unknown))))
         instance_no=raw.get('instance')
@@ -136,6 +144,7 @@ def load_settings(path, license_config=None, *, standalone=False):
     c={
         'instance_no':instance_no,
         'interface_language':raw.get('interface_language','ru'),
+        'hide_traders':raw.get('hide_traders',False),
         'preserve_source_coverage':True,'hold_until_resolution_events':[],
         'max_spread':.05,'buy_spread_filter':False,'poll_seconds':5,
         'limit_entry_seconds':0,'limit_entry_enabled':False,
@@ -155,6 +164,7 @@ def load_settings(path, license_config=None, *, standalone=False):
     enabled=raw.get('limit_entry_enabled',False)
     if not isinstance(enabled,bool):raise ValueError('limit_entry_enabled must be boolean')
     c['limit_entry_enabled']=enabled
+    if not isinstance(c['hide_traders'],bool):raise ValueError('hide_traders must be boolean')
     for key,default,minimum,maximum in (
         ('limit_entry_timeout_seconds',120,1,3600),
         ('limit_entry_price_offset_cents',2,1,100),
@@ -2573,6 +2583,9 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         if len(c.get('traders') or [])>1:
             owner_index=len(parts)
             owner=str(identity).zfill(2) if str(identity).isdigit() else str(identity)
+            is_trader_name=any(str(t.get('name') or '')==str(identity)
+                               for t in c.get('traders',[]) if isinstance(t,dict))
+            owner=display_trader_name(owner,c.get('hide_traders',False) and is_trader_name)
             parts.append((field(owner,6),owner_tint))
         parts.append((' ',GREY))
         used=sum(cells(t) for t,_ in parts)
@@ -2715,7 +2728,8 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     for trader in display_traders:
         if not isinstance(trader,dict):continue
         raw_name=' '.join(str(trader.get('name') or trader.get('wallet') or 'assigned trader').split())
-        name=(compact(raw_name,31)+'…' if cells(raw_name)>32 else compact(raw_name,32))
+        shown_name=display_trader_name(raw_name,c.get('hide_traders',False))
+        name=(compact(shown_name,31)+'…' if cells(shown_name)>32 else compact(shown_name,32))
         ratio=trader.get('multiplier',trader.get('ratio',selected.get('multiplier')))
         try:ratio_text=f'{float(ratio):.4f}' if ratio is not None else None
         except (TypeError,ValueError,OverflowError):ratio_text=None
@@ -2771,7 +2785,9 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     configured={t.get('wallet','').lower() for t in c['traders']}
     excluded={w:x for w,x in store.state.get('excluded_sources',{}).items() if wallet_text(w) in configured}
     if excluded:
-        lines.append(line(('EXCLUDED ',RED),(', '.join(x['name'] for x in excluded.values()),BLUE),(' | both sides held; no new copying',GREY)))
+        excluded_names=', '.join(display_trader_name(x['name'],c.get('hide_traders',False))
+                                  for x in excluded.values())
+        lines.append(line(('EXCLUDED ',RED),(excluded_names,BLUE),(' | both sides held; no new copying',GREY)))
     stats_lines=lines[stats_start:]
     del lines[stats_start:]
     recent=[a for a in store.state.get('recent_actions',[])
@@ -3149,7 +3165,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
                 source_tint=TRADER_GREEN
                 if hyperlinks and color and wallet:
                     source_tint+=link_escape('https://polymarket.com/profile/'+wallet)
-                parts.append((compact(name,6),source_tint))
+                parts.append((compact(display_trader_name(name,c.get('hide_traders',False)),6),source_tint))
         if kind in ('BUY','BUY_ADD','BUY_MARKET_FULL','BUY_MARKET_PARTIAL') and action.get('remaining_to_buy') is not None:
             remaining=action['remaining_to_buy']
             if matches:
@@ -3215,7 +3231,8 @@ def run(path, *, once=False, check=False, license_session=None, standalone=False
     assigned_traders=c.get('assigned_traders')
     if not isinstance(assigned_traders,list) or not assigned_traders:
         assigned_traders=c.get('traders') or [assigned]
-    trader_names=', '.join(str(t.get('name') or t.get('wallet') or 'unassigned')
+    trader_names=', '.join(display_trader_name(t.get('name') or t.get('wallet') or 'unassigned',
+                                                c.get('hide_traders',False))
                            for t in assigned_traders if isinstance(t,dict)) or 'unassigned'
     ratio=assigned.get('multiplier',assigned.get('ratio'))
     print(f"COPY config: {Path(path).resolve()}  instance: {GREEN}{c['instance_no']}{RESET} "

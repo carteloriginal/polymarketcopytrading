@@ -116,13 +116,29 @@ def exact_buy_quote(quantity, ask, ceiling, tick, *, nearest=False, rate=0., exp
             quote_without_depth=True
             if asks is None or sum(q for p,q in asks if p<=price+1e-9)+1e-8>=qty:
                 options.append((qty,-price))
+    # If the initial slippage/spread quote cannot fill the copied amount,
+    # sweep the remaining visible asks up to the highest valid price below 1.
+    # A partial depth match at a cheaper price should not discard the whole
+    # source trade when the remainder is available a little higher.
+    report_last=int(last)
+    if not options and asks is not None:
+        legal_last=int(((Decimal('1')-step)/step).to_integral_value(rounding=ROUND_DOWN))
+        report_last=max(report_last,legal_last)
+        for n in range(max(int(first),int(last)+1),legal_last+1):
+            price=float(n*step)
+            try:qty=exact_buy_quantity(quantity,price,strict=False)
+            except ValueError:continue
+            if qty+1e-8>=min_quantity and sum(q for p,q in asks if p<=price+1e-9)+1e-8>=qty:
+                options.append((qty,-price))
+                break
     if not options and not nearest:raise ValueError('Insufficient depth or no executable event price within limit')
     if not options:
-        available=sum(q for p,q in (asks or []) if p<=float(last*step)+1e-9)
+        max_price=float(report_last*step)
+        available=sum(q for p,q in (asks or []) if p<=max_price+1e-9)
         if asks is not None and quote_without_depth:
             raise RoundedQuoteUnavailable(
-                f'Not enough sell volume at the allowed price (max price {float(last*step):g}; target {quantity:g}; available {available:g})',
-                'event_insufficient_ask_depth',max_price=float(last*step),
+                f'Not enough sell volume at the allowed price (max price {max_price:g}; available {available:g}; required {quantity:g})',
+                'event_insufficient_ask_depth',max_price=max_price,
                 target=float(quantity),available=float(available))
         raise RoundedQuoteUnavailable('No executable price tick exists inside the allowed price interval')
     qty,negative_price=min(options,key=lambda x:(-x[1],x[0]))
@@ -148,11 +164,25 @@ def market_buy_quote(quantity, ask, ceiling, tick, *, rate=0., exponent=1., asks
         quote_without_depth=True
         if asks is not None and sum(q for p,q in asks if p<=price+1e-9)+1e-8<qty:continue
         return price,qty
-    available=sum(q for p,q in (asks or []) if p<=ceiling+1e-9)
+    # Keep trying the full copied amount against deeper asks up to the
+    # exchange's highest legal price before reporting insufficient depth.
+    if asks is not None:
+        step=Decimal(str(tick))
+        legal_last=int(((Decimal('1')-step)/step).to_integral_value(rounding=ROUND_DOWN))
+        for n in range(max(first,last+1),legal_last+1):
+            price=float(step*n)
+            amount=float((Decimal(str(quantity))*Decimal(str(price))).quantize(Decimal('.01'),rounding=ROUND_CEILING))
+            if amount<1:continue
+            qty=amount/price
+            if qty+1e-8<quantity:continue
+            if sum(q for p,q in asks if p<=price+1e-9)+1e-8>=qty:
+                return price,qty
+    report_ceiling=(1.-tick) if asks is not None else ceiling
+    available=sum(q for p,q in (asks or []) if p<=report_ceiling+1e-9)
     if asks is not None and quote_without_depth:
         raise RoundedQuoteUnavailable(
-            f'Not enough sell volume at the allowed price (max price {ceiling:g}; target {quantity:g}; available {available:g})',
-            'event_insufficient_ask_depth',max_price=float(ceiling),
+            f'Not enough sell volume at the allowed price (max price {report_ceiling:g}; available {available:g}; required {quantity:g})',
+            'event_insufficient_ask_depth',max_price=float(report_ceiling),
             target=float(quantity),available=float(available))
     raise RoundedQuoteUnavailable('No executable price tick exists inside the allowed price interval')
 

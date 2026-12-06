@@ -5,3 +5,5 @@ trader_wallet: '0x0000000000000000000000000000000000000000'
 trader_name: Trader
 ratio: 0.1
 interface_language: en
+# Mask trader names in terminal output while keeping profile links active.
+hide_traders: false
