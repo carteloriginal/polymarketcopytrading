@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a robot improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem should this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Trading and safety considerations
+      description: "Describe effects on order execution, balances, and open positions."

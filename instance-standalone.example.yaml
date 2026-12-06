@@ -1,0 +1,7 @@
+# Optional standalone mode: one source trader, without the Crypto Cartel service.
+mode: standalone
+instance: 1
+trader_wallet: '0x0000000000000000000000000000000000000000'
+trader_name: Trader
+ratio: 0.1
+interface_language: en

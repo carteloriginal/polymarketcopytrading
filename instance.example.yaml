@@ -1,0 +1,4 @@
+# Copy to instance.yaml and set the instance number from your license.
+mode: service
+instance: 1
+interface_language: en

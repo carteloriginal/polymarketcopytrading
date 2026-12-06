@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a reproducible robot issue without sharing private account data.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Never include wallet keys, license keys, GitHub tokens, proxy credentials, account identifiers, or unredacted logs."
+  - type: input
+    id: version
+    attributes:
+      label: Robot version
+      placeholder: "2.x.x"
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Mode
+      description: "Service or standalone; do not include license details."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: "Remove wallet addresses, tokens, private market data, and server URLs before posting."
