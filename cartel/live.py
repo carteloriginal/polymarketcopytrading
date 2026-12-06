@@ -926,19 +926,33 @@ class LiveCopier(Copier):
         return self.gateway.balance(token) if allowance else self.gateway.inventory(token)
 
     def sync_position_inventory(self,pos,actual,reason):
-        """Make exchange-reported inventory authoritative after order recovery."""
+        """Reconcile balances without treating one zero read as a confirmed exit."""
         cid=pos['condition'];token=str(pos['token'])
         if pos.get('status')!='open' or self.active(cid):
             raise InventoryWait(token,pos.get('quantity',0),actual,reason,cid)
         expected=max(0.,number(pos.get('quantity',0)))
         actual=max(0.,number(actual))
-        if abs(actual-expected)<=1e-8:return actual
+        if abs(actual-expected)<=1e-8:
+            clear_inventory_wait(self.store,cid)
+            return True
+        if actual<=1e-12:
+            # A balance endpoint can briefly return zero after a confirmed
+            # fill. Without a confirmed SELL/SETTLE, closing here hides a real
+            # position and fabricates a zero-PnL MARKET_CLOSED event.
+            previous=self.store.state.get('inventory_waits',{}).get(cid)
+            wait=InventoryWait(token,expected,actual,reason,cid)
+            record_inventory_wait(self.store,pos.get('event_key'),cid,wait)
+            if not previous or previous.get('expected')!=expected or previous.get('actual')!=actual:
+                logging.getLogger(__name__).warning(
+                    'INVENTORY CHECK waiting | %s | balance reported zero; '
+                    'kept open quantity %.6f pending confirmed exit',cid,expected)
+            return False
         self.store.commit('LIVE_INVENTORY_SYNC',dict(condition=cid,token=token,
             expected=expected,actual=actual,reason=reason))
         clear_inventory_wait(self.store,cid)
         getattr(self,'error_logger',lambda _:None)(
             f'INVENTORY SYNC | {pos.get("event_key") or cid} | {expected:.6f} -> {actual:.6f} | {reason}')
-        return actual
+        return True
 
     def execute_event(self,rows,key,adding=False):
         previous=self.busy;self.busy=True
@@ -1197,7 +1211,7 @@ class LiveCopier(Copier):
             inventory=self.gateway.inventory(pos['token'])
             if abs(inventory-pos['quantity'])>1e-8:
                 inventory=self.current_inventory(pos['token'])
-                self.sync_position_inventory(pos,inventory,'BUY basket')
+                if not self.sync_position_inventory(pos,inventory,'BUY basket'):return
         self.account()
         rotating=next((r['condition'] for r in rows if r.get('rotation')),None)
         event_c=self.event_config(key)
@@ -1238,7 +1252,7 @@ class LiveCopier(Copier):
             if pos and pos.get('status')=='open' and pos.get('token')==token:
                 if abs(inventory-pos['quantity'])>1e-8:
                     inventory=self.current_inventory(token)
-                    self.sync_position_inventory(pos,inventory,'BUY basket')
+                    if not self.sync_position_inventory(pos,inventory,'BUY basket'):return
                 expected=pos['quantity']
             elif (not expected and pos and pos.get('status')=='sold' and pos.get('token')==token
                     and 0<pos.get('dust_quantity',0)<.01
@@ -1617,7 +1631,7 @@ class LiveCopier(Copier):
             pos=self.store.state['positions'].get(cid)
             if pos and pos.get('status')=='open':
                 actual=self.current_inventory(pos['token'])
-                self.sync_position_inventory(pos,actual,'manual sale')
+                if not self.sync_position_inventory(pos,actual,'manual sale'):continue
 
     def close_manual_events(self):
         exits=self.store.state.get('manual_event_exits',{})
@@ -2215,7 +2229,7 @@ class LiveCopier(Copier):
             actual=self.gateway.inventory(pos['token'])
             if abs(actual-pos['quantity'])>1e-8:
                 actual=self.current_inventory(pos['token'])
-                self.sync_position_inventory(pos,actual,'BUY ADD')
+                if not self.sync_position_inventory(pos,actual,'BUY ADD'):return
                 pos=self.store.state['positions'][cid]
             book=self.api.book(pos['token']);asks=levels(book,'asks')
             if not asks:return
@@ -2283,7 +2297,7 @@ class LiveCopier(Copier):
             if cid in self.pending():self.store.commit('CANCEL_PENDING',dict(condition=cid))
             pos=self.store.state['positions'][cid]
             actual=self.current_inventory(pos['token'])
-            self.sync_position_inventory(pos,actual,'SELL')
+            if not self.sync_position_inventory(pos,actual,'SELL'):return
             pos=self.store.state['positions'][cid]
             if pos.get('status')!='open':return
             desired=data.get('quantity',pos['quantity'])
@@ -2426,7 +2440,7 @@ class LiveCopier(Copier):
         actual=self.gateway.inventory(p['token'])
         if pos and pos.get('status')=='open' and pos.get('token')==p['token'] and abs(actual-expected)>1e-8:
             actual=self.current_inventory(p['token'])
-            self.sync_position_inventory(pos,actual,'BUY')
+            if not self.sync_position_inventory(pos,actual,'BUY'):return
             expected=pos['quantity']
         elif abs(actual-expected)>1e-8:
             wait=InventoryWait(p['token'],expected,actual,'BUY',p['condition'])
