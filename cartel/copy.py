@@ -2692,7 +2692,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.53',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.54',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

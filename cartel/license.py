@@ -64,12 +64,9 @@ class _IPv4HTTPSConnection(HTTPSConnection):
             if not _ROUTE_LOGGED:
                 # License validation runs before the dashboard/runtime logger
                 # exists, so print the actual socket route directly at startup.
-                # Both addresses are public network metadata, never credentials.
-                print(
-                    f"\nLICENSE NETWORK: source IPv4 {local}; "
-                    f"license server IPv4 {peer}",
-                    flush=True,
-                )
+                # The source address is what the license service sees and is
+                # the only route detail needed in the startup display.
+                print(f"\nLICENSE NETWORK: source IPv4 {local}", flush=True)
                 _ROUTE_LOGGED = True
 
 
