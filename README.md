@@ -91,7 +91,7 @@ POLYMARKET_SIGNATURE_TYPE=3
 
 Use the last two settings when Polymarket identifies the account wallet as a **Deposit Wallet**. `POLYMARKET_FUNDER` is its public address from the Polymarket profile menu; `POLYMARKET_PRIVATE_KEY` remains the private key of its owner/signer. The wallet type setting is based on the account wallet, not whether you sign in with email or MetaMask: `0` is EOA, `1` Polymarket Proxy, `2` Gnosis Safe, and `3` Deposit Wallet. For a Deposit Wallet, do not use `1` or `2`; they select different wallet types. See [Polymarket wallet types](https://docs.polymarket.com/trading/wallets-auth).
 
-In `instance.yaml`, set the instance number assigned to the license. The service provides the assigned traders, copy ratio, and market categories. `interface_language` is local to this installation. Set `hide_traders: true` to mask trader names in terminal output (for example, `vegst95` becomes `v*****`); profile links remain active. Supported language codes: `en`, `ru`, `zh`, `kk`, `es`, `pr`, `fr`, `de`, `tr`, `ka`, `ko`, `vn`, `th`, and `id`.
+In `instance.yaml`, set the instance number assigned to the license. The service provides the assigned traders, copy ratio, and market categories. `interface_language` is local to this installation. Set `hide_traders: true` to show trader names and wallet addresses as `Anon` in terminal output; profile links remain active. Supported language codes: `en`, `ru`, `zh`, `kk`, `es`, `pr`, `fr`, `de`, `tr`, `ka`, `ko`, `vn`, `th`, and `id`.
 
 Optional `.env` values are documented in `.env.example`. Add them only if your wallet or enabled features need them. Keep `.env` and `instance.yaml` private; both are ignored by Git. Use a dedicated wallet and keep only the intended trading balance in it.
 

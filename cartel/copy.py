@@ -93,10 +93,10 @@ def wallet_text(value):
 
 
 def display_trader_name(value, hidden=False):
-    """Return a display-only trader label, preserving a stable first initial."""
+    """Return a display-only label without exposing names or wallet addresses."""
     name=' '.join(str(value or '').split())
     if not hidden or not name:return name
-    return name[0]+'*****'
+    return 'Anon'
 
 
 def normalize_excluded(state):
@@ -2588,9 +2588,14 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
         if len(c.get('traders') or [])>1:
             owner_index=len(parts)
             owner=str(identity).zfill(2) if str(identity).isdigit() else str(identity)
-            is_trader_name=any(str(t.get('name') or '')==str(identity)
-                               for t in c.get('traders',[]) if isinstance(t,dict))
-            owner=display_trader_name(owner,c.get('hide_traders',False) and is_trader_name)
+            owner_key=str(identity).strip().casefold()
+            owner_wallet_key=str(owner_wallet or '').strip().casefold()
+            is_trader=any(owner_key in {
+                str(t.get('name') or '').strip().casefold(),
+                str(t.get('wallet') or '').strip().casefold()
+            } or (owner_wallet_key and owner_wallet_key==str(t.get('wallet') or '').strip().casefold())
+              for t in c.get('traders',[]) if isinstance(t,dict))
+            owner=display_trader_name(owner,c.get('hide_traders',False) and is_trader)
             parts.append((field(owner,6),owner_tint))
         parts.append((' ',GREY))
         used=sum(cells(t) for t,_ in parts)
@@ -2687,7 +2692,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.52',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.53',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
