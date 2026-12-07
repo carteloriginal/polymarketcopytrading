@@ -969,7 +969,13 @@ class LiveCopier(Copier):
                 try:return self._execute_event(rows,key,adding)
                 except EventQuoteChanged as exc:
                     if attempt:
-                        self.event_execution_reason='event_recheck_changed'
+                        detail=str(exc).casefold()
+                        if 'depth changed before submission' in detail:
+                            self.event_execution_reason='event_insufficient_ask_depth'
+                        elif 'source quantities changed before submission' in detail:
+                            self.event_execution_reason='event_source_changed'
+                        else:
+                            self.event_execution_reason='event_recheck_changed'
                         getattr(self,'error_logger',lambda _:None)('ENTRY execution waiting | '+key+' | '+str(exc))
                         return
                     # Rebuild this still-unsubmitted basket from the snapshot

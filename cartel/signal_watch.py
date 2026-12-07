@@ -23,11 +23,14 @@ _DEFER_LABELS={
     'event_entry_not_allowed':'вход запрещён текущими правилами источника',
     'event_market_filter_disabled':'тематика рынка отключена в настройках инстанса',
     'event_market_category_unknown':'не удалось надёжно определить тематику рынка',
+    'event_market_category_catalog_unavailable':'не удалось получить список категорий рынка',
     'event_coverage_unavailable':'не удалось подтвердить покрытие всех позиций корзины',
     'event_coverage_waiting':'проверка покрытия корзины ожидает данных',
+    'event_identity_waiting':'не удалось однозначно сопоставить рынок с событием',
     'event_ratio_mismatch':'рассчитанные пропорции корзины не прошли проверку',
     'event_minimum':'объём одной или нескольких позиций ниже минимума ордера',
     'event_unavailable':'рынок временно недоступен',
+    'event_not_open':'рынок закрыт или не принимает ордера',
     'event_spread':'спред выше допустимого',
     'event_incomplete':'не удалось собрать полную корзину рынка',
     'event_conflict':'обнаружен конфликт позиций/рынков',
@@ -42,7 +45,12 @@ _DEFER_LABELS={
     'event_foreign_inventory':'обнаружен неучтённый остаток токенов',
     'event_empty_book':'нет предложений в книге ордеров',
     'event_insufficient_ask_depth':'недостаточно объёма продавцов',
-    'event_entry_price_distance':'нет исполнимой цены в допустимом диапазоне',
+    'event_source_changed':'объёмы или цена изменились при проверке — пересчёт',
+    'event_recheck_changed':'условия входа изменились',
+    'event_copy_target_unavailable':'не удалось определить размер копирования',
+    'event_owner_exit_waiting':'обнаружен неучтённый остаток токенов',
+    'event_trader_scale_waiting':'не удалось определить размер позиции трейдера',
+    'limit_price_unavailable':'нет подходящей цены для лимитного ордера',
     'event_crossed_book':'стакан пересёкся; безопасную цену определить нельзя',
     'event_entry_price_distance':'цена ушла дальше допустимого отклонения',
     'event_balance_below_minimum':'доступного баланса недостаточно для минимального ордера',
@@ -117,8 +125,8 @@ def _defer_summary(counts):
         blockers=[('event_deferred',1)]
     blockers.sort(key=lambda item:(item[0]=='event_deferred',item[0]))
     # Codes and counts are retained in structured diagnostics, not user logs.
-    details=[_DEFER_LABELS.get(key,'причина пока не уточнена') for key,_ in blockers]
-    return blockers[0][0], localize('; '.join(details)), blockers
+    details=[localize(_DEFER_LABELS.get(key,'условия входа изменились')) for key,_ in blockers]
+    return blockers[0][0], '; '.join(details), blockers
 
 
 def source_composition(rows,event):
@@ -796,6 +804,11 @@ class SignalWatch:
             self.record(signal,'submitted',json.dumps(dict(counts),sort_keys=True))
         if not started:
             reason,reason_text,blockers=_defer_summary(counts)
+            unknown=[key for key,_ in blockers if key not in _DEFER_LABELS]
+            if unknown:
+                getattr(bot,'error_logger',lambda _:None)(
+                    'ENTRY blocker has no display mapping | '+json.dumps(
+                        dict(event=event,blockers=unknown),sort_keys=True,separators=(',',':')))
             execution_detail=getattr(bot,'event_execution_detail',None) or {}
             if reason=='event_insufficient_ask_depth' and execution_detail.get('max_price') is not None:
                 available=float(execution_detail.get('available') or 0)
