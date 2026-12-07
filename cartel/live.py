@@ -928,6 +928,11 @@ class LiveCopier(Copier):
     def sync_position_inventory(self,pos,actual,reason):
         """Reconcile balances without treating one zero read as a confirmed exit."""
         cid=pos['condition'];token=str(pos['token'])
+        if pos.get('status') in ('sold','settled','voided'):
+            # A terminal local trade is authoritative: a zero wallet balance
+            # is expected, so it must not create an inventory wait.
+            clear_inventory_wait(self.store,cid)
+            return False
         if pos.get('status')!='open' or self.active(cid):
             raise InventoryWait(token,pos.get('quantity',0),actual,reason,cid)
         expected=max(0.,number(pos.get('quantity',0)))
@@ -1799,6 +1804,14 @@ class LiveCopier(Copier):
     def reconcile_closed_positions(self):
         opened=[p for p in self.store.state.get('positions',{}).values()
                 if p.get('status')=='open' and p.get('token') and p.get('condition')]
+        waits=self.store.state.get('inventory_waits',{})
+        # Settled/sold positions no longer require an exchange balance check.
+        # Remove stale waits before querying the Data API, whose CLOSED feed
+        # may not include a locally accounted settlement.
+        for wait_key in list(waits):
+            pos=self.store.state.get('positions',{}).get(wait_key,{})
+            if pos.get('status') in ('sold','settled','voided'):
+                clear_inventory_wait(self.store,wait_key)
         waits=self.store.state.get('inventory_waits',{})
         # Internal position keys are condition|token, while the Data API's
         # condition filter and condition_id contain only the condition hash.

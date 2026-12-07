@@ -2357,6 +2357,9 @@ def pending_event_summary(state):
         rows.setdefault(cid,row)
     for cid,wait in state.get('inventory_waits',{}).items():
         pos=state.get('positions',{}).get(cid,{})
+        # Terminal positions cannot have a live token-balance mismatch. Old
+        # waits left behind after settlement must not inflate the pending UI.
+        if pos.get('status') in ('sold','settled','voided'):continue
         rows[cid]=dict(pos,condition=cid,event_key=wait.get('event_key') or pos.get('event_key'),
                        reason='inventory_wait',inventory_wait=wait)
     events={}
@@ -2692,7 +2695,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.54',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.55',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
