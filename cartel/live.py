@@ -28,7 +28,7 @@ from .copy import (Store, Copier, candidate, eligible_market, levels,
     fee_per_share, instance_lock, render, position_layout, one_sided,
     annotate_buy_progress, buy_spread_ceiling, addition_needed, minimum_add_quantity, buy_minimum_met, minimum_sale_quantity, accepted_buy_excess, quantity_buy_plan, prune_runtime_log_archives, polymarket_market_url)
 from .reconcile import (InventoryWait,record_inventory_wait,clear_inventory_wait,
-                                  INVENTORY_DUST_THRESHOLD)
+                                  INVENTORY_DUST_THRESHOLD,sell_quantity)
 
 MARKET_FALLBACK_MAX_WAIT_SECONDS=120
 
@@ -2371,7 +2371,6 @@ class LiveCopier(Copier):
                 step=Decimal(str(tick))
                 floor=max(tick,float((Decimal(str(lower))/step).to_integral_value(rounding=ROUND_CEILING)*step))
             if data.get('rebalance'):
-                from .reconcile import sell_quantity
                 qty=sell_quantity(qty,pos['quantity'])
             else:qty=down(minimum_sale_quantity(qty,pos['quantity'],book),.01)
             # The fresh exchange inventory is authoritative. If the book's

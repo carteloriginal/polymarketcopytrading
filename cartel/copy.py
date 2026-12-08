@@ -1724,6 +1724,7 @@ class Copier:
 
     def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None):
         """Follow complete source snapshots; never infer an exit from a failed scan."""
+        from .reconcile import sell_quantity
         if not self.c.get('follow_source_changes'):
             return
         from .reconcile import InventoryWait,record_inventory_wait
@@ -1830,7 +1831,6 @@ class Copier:
                     else:floor=max(tick,best-slippage)
                     executable=sellable_bid_quantity(book,qty,floor)
                     if scale:
-                        from .reconcile import sell_quantity
                         qty=sell_quantity(min(qty,executable),pos['quantity'])
                     else:qty=minimum_sale_quantity(qty,pos['quantity'],book)
                     if not scale:qty=sell_quantity(min(qty,executable),pos['quantity'])
@@ -2763,7 +2763,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.57',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.58',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
