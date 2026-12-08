@@ -337,6 +337,17 @@ def liquidation(book, qty, rate, exponent):
     return None
 
 
+def sellable_bid_quantity(book, desired, floor):
+    """Return the quantity currently executable above the configured sell floor."""
+    remaining=max(0.,float(desired));available=0.
+    for price,size in levels(book,'bids'):
+        if price+1e-9<float(floor):break
+        take=min(remaining,float(size))
+        available+=take;remaining-=take
+        if remaining<=1e-8:break
+    return available
+
+
 def hedged_markets(positions):
     """Ignore residual dust <=0.05 tokens, then check simultaneous sides."""
     sides = collections.defaultdict(set)
@@ -1725,6 +1736,16 @@ class Copier:
         update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at)
         by_name=dict(holdings)
         observations=self.store.state.setdefault('source_exit_observations',{})
+        wait_logs=getattr(self,'_source_exit_wait_logs',{})
+        self._source_exit_wait_logs=wait_logs
+        def exit_wait(pos,reason,**details):
+            cid=pos['condition'];signature=(reason,tuple(sorted(details.items())))
+            if wait_logs.get(cid)==signature:return
+            wait_logs[cid]=signature
+            payload=' '.join(f'{key}={value}' for key,value in sorted(details.items()))
+            getattr(self,'error_logger',lambda _:None)(
+                f'SOURCE EXIT WAIT | {pos.get("title") or cid} | reason: {reason}'
+                +(f' | {payload}' if payload else ''))
         for pos in list(self.store.opened()):
             cid=pos['condition']; sources=pos.get('sources',[])
             scale=self.store.state.get('event_scales',{}).get(pos.get('event_key'))
@@ -1787,42 +1808,68 @@ class Copier:
                     qty=quantity_delta(wanted,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
                     if qty<.01-1e-8:continue
                 if rate_limit_active():
-                    counts['rate_limited']+=1;counts['source_exit_waiting']+=1;continue
+                    counts['rate_limited']+=1;counts['source_exit_waiting']+=1
+                    exit_wait(pos,'temporary rate limit',requested=f'{qty:.2f}')
+                    continue
                 try:
                     payout=self.api.settlement(cid,pos['token'])
                     if payout is not None:
                         self.execute('SETTLE',dict(condition=cid,payout=payout));continue
                     book=self.api.book(pos['token'])
+                    bids=levels(book,'bids')
+                    if not bids:
+                        counts['source_exit_waiting']+=1
+                        exit_wait(pos,'no buy offers in the order book',requested=f'{qty:.2f}')
+                        continue
+                    tick=max(.000001,number(book.get('tick_size','.01')))
+                    best=bids[0][0]
+                    slippage=max(0.,number(self.c.get('live_max_slippage',.02)))
+                    if scale:
+                        slippage=min(slippage,best*.1)
+                        floor=max(tick,math.ceil((best-slippage)/tick-1e-9)*tick)
+                    else:floor=max(tick,best-slippage)
+                    executable=sellable_bid_quantity(book,qty,floor)
                     if scale:
                         from .reconcile import sell_quantity
-                        qty=sell_quantity(qty,pos['quantity'])
+                        qty=sell_quantity(min(qty,executable),pos['quantity'])
                     else:qty=minimum_sale_quantity(qty,pos['quantity'],book)
+                    if not scale:qty=sell_quantity(min(qty,executable),pos['quantity'])
+                    minimum=.01 if scale else min(pos['quantity'],max(5.,number(book.get('min_order_size',5))))
+                    if qty<minimum-1e-8:
+                        counts['source_exit_waiting']+=1
+                        exit_wait(pos,'not enough bid volume within sell slippage',
+                            requested=f'{minimum:.2f}',available=f'{executable:.2f}',
+                            best_bid=f'{best:.3f}',minimum_bid=f'{floor:.3f}')
+                        continue
                     gross=liquidation(book,qty,0,pos['exponent'])
                     proceeds=liquidation(book,qty,pos['rate'],pos['exponent'])
                     # Fixed-scale reconciliation preserves the source target even
                     # when the sale or the remaining position is worth under $1.
                     rest=pos['quantity']-qty
-                    rest_value=liquidation(book,rest,0,pos['exponent'])
-                    minimum=.01 if scale else max(5.,number(book.get('min_order_size',5)))
                     blocked=(gross is None or proceeds is None or qty<minimum or rest<0)
                     if not scale:
-                        blocked=blocked or rest<5-1e-8 or rest_value is None
+                        blocked=blocked or rest<5-1e-8
                     if blocked:
-                        counts['source_exit_waiting']+=1;continue
+                        counts['source_exit_waiting']+=1
+                        exit_wait(pos,'sale would leave an untradeable remainder',
+                            requested=f'{qty:.2f}',remaining=f'{rest:.2f}')
+                        continue
                     self.execute('PARTIAL_SELL',dict(condition=cid,quantity=qty,
                         proceeds=proceeds,sale_fees=max(0.,gross-proceeds),
                         reason=('event budget rebalance' if scale and scale.get('budget_policy') and
                                 all(remaining[n]>=baseline[n] for n in sources) else 'source partial exit'),
                         rebalance=bool(scale),source_target=wanted if scale else None))
-                    counts['sold']+=1;observations.pop(cid,None)
+                    counts['sold']+=1;observations.pop(cid,None);wait_logs.pop(cid,None)
                 except InventoryWait as exc:
                     record_inventory_wait(self.store,pos.get('event_key'),cid,exc)
                     counts['source_exit_waiting']+=1
-                except MarketUnavailable:
-                    counts['source_exit_waiting']+=1
-                except StaleBook:
-                    counts['source_exit_waiting']+=1
+                    exit_wait(pos,'token balance has not caught up',expected=f'{exc.expected:.2f}',actual=f'{exc.actual:.2f}')
+                except MarketUnavailable as exc:
+                    counts['source_exit_waiting']+=1;exit_wait(pos,'market data unavailable',detail=str(exc)[:120])
+                except StaleBook as exc:
+                    counts['source_exit_waiting']+=1;exit_wait(pos,'order book is stale',detail=str(exc)[:120])
                 except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
+                    exit_wait(pos,'sell submission failed',detail=f'{type(exc).__name__}: {str(exc)[:120]}')
                     errors.append(f'source partial exit {cid}: {exc}')
                 continue
             opposite={str(x['asset']) for x in same_market}
@@ -1846,26 +1893,47 @@ class Copier:
                 if payout is not None:
                     self.execute('SETTLE',dict(condition=cid,payout=payout));continue
                 book=self.api.book(pos['token'])
-                proceeds=liquidation(book,pos['quantity'],pos['rate'],pos['exponent'])
-                if proceeds is None or pos['quantity']<.01-1e-8:
-                    counts['source_exit_waiting']+=1;continue
+                bids=levels(book,'bids')
+                if not bids:
+                    counts['source_exit_waiting']+=1
+                    exit_wait(pos,'no buy offers in the order book',requested=f'{pos["quantity"]:.2f}')
+                    continue
+                tick=max(.000001,number(book.get('tick_size','.01')))
+                best=bids[0][0]
+                floor=max(tick,best-max(0.,number(self.c.get('live_max_slippage',.02))))
+                executable=sellable_bid_quantity(book,pos['quantity'],floor)
+                qty=sell_quantity(min(pos['quantity'],executable),pos['quantity'])
+                minimum=min(pos['quantity'],max(5.,number(book.get('min_order_size',5))))
+                if qty<minimum-1e-8:
+                    counts['source_exit_waiting']+=1
+                    exit_wait(pos,'not enough bid volume within sell slippage',
+                        requested=f'{minimum:.2f}',available=f'{executable:.2f}',
+                        best_bid=f'{best:.3f}',minimum_bid=f'{floor:.3f}')
+                    continue
+                proceeds=liquidation(book,qty,pos['rate'],pos['exponent'])
+                if proceeds is None or qty<.01-1e-8:
+                    counts['source_exit_waiting']+=1
+                    exit_wait(pos,'bid depth changed during sell check',requested=f'{qty:.2f}')
+                    continue
                 # Only binary, known complementary outcomes can authorize a reversal.
                 if target:
                     ids=array(self.api.market(cid).get('clobTokenIds',[]))
                     if len(ids)!=2 or set(ids)!={pos['token'],target}:
                         target=None
-                self.execute('SELL',dict(condition=cid,proceeds=proceeds,
-                    sale_fees=max(0.,liquidation(book,pos['quantity'],0,pos['exponent'])-proceeds),reason='source exit',
+                self.execute('SELL',dict(condition=cid,quantity=qty,proceeds=proceeds,
+                    sale_fees=max(0.,liquidation(book,qty,0,pos['exponent'])-proceeds),reason='source exit',
                     rotation_token=target,rotation_sources=sources))
-                counts['sold']+=1;observations.pop(cid,None)
+                counts['sold']+=1;observations.pop(cid,None);wait_logs.pop(cid,None)
             except InventoryWait as exc:
                 record_inventory_wait(self.store,pos.get('event_key'),cid,exc)
                 counts['source_exit_waiting']+=1
-            except MarketUnavailable:
-                counts['source_exit_waiting']+=1
-            except StaleBook:
-                counts['source_exit_waiting']+=1
+                exit_wait(pos,'token balance has not caught up',expected=f'{exc.expected:.2f}',actual=f'{exc.actual:.2f}')
+            except MarketUnavailable as exc:
+                counts['source_exit_waiting']+=1;exit_wait(pos,'market data unavailable',detail=str(exc)[:120])
+            except StaleBook as exc:
+                counts['source_exit_waiting']+=1;exit_wait(pos,'order book is stale',detail=str(exc)[:120])
             except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
+                exit_wait(pos,'sell submission failed',detail=f'{type(exc).__name__}: {str(exc)[:120]}')
                 errors.append(f'source exit {cid}: {exc}')
         # Persisted sale intent survives restart and a temporarily unavailable new book.
         for cid,pos in list(self.store.state['positions'].items()):
@@ -2695,7 +2763,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.56',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.57',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

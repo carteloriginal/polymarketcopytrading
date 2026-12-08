@@ -2323,13 +2323,19 @@ class LiveCopier(Copier):
             from .reconcile import active_event_orders
             if data.get('rebalance') and active_event_orders(self.store.state,pos.get('event_key')):return
             if data.get('rebalance'):
-                targets=self.refresh_event_targets(pos.get('event_key'),[pos])
-                if targets is None or (cid,pos['token']) not in targets:return
-                # A source increase since the sell signal cancels/reduces this sale.
+                # _follow_sources already computed this target from a complete,
+                # accepted owner snapshot. Re-fetching the whole event here
+                # delayed the sale and rejected confirmed exits when the source
+                # had just closed its final event position.
+                source_target=data.get('source_target')
+                if source_target is None:
+                    getattr(self,'error_logger',lambda _:None)(
+                        f'SOURCE EXIT WAIT | {pos.get("title") or cid} | reason: source target missing')
+                    return
                 from .reconcile import quantity_delta
-                target=max(0,pos['quantity']+targets[(cid,pos['token'])])
-                desired=min(desired,quantity_delta(target,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell)
-                data=dict(data,source_target=pos['quantity']-desired)
+                desired=min(desired,quantity_delta(max(0.,float(source_target)),pos['quantity'],
+                    accepted_buy_excess(self.store.state,pos)).sell)
+                data=dict(data,source_target=max(0.,float(source_target)))
             desired=min(desired,pos['quantity'])
             qty=down(min(desired,pos['quantity']),.01)
             clear_inventory_wait(self.store,cid)
