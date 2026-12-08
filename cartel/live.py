@@ -2013,7 +2013,17 @@ class LiveCopier(Copier):
         if abs(inventory-expected)>.010001:return False
         if missing_closed:
             payout=self.api.settlement(o['condition'],o['token'])
-            if payout is not None and inventory<=.010001 and not redemption_verified:
+            # A resolved market plus zero inventory can mean a previously
+            # confirmed position was redeemed. Keep that case open until the
+            # wallet activity audit proves the redemption. An order with no
+            # acknowledged submission, matched amount, accounted fill or local
+            # position has no position to redeem: once the exact-order trade
+            # query, open-order query, cancellation lookup and inventory all
+            # agree twice, do not leave a phantom pending entry forever.
+            possible_fill=(expected>.010001 or number(o.get('accounted',0))>.010001
+                or number(o.get('exchange_matched',0))>.010001 or bool(o.get('fills')))
+            if (payout is not None and inventory<=.010001 and not redemption_verified
+                    and possible_fill):
                 return False # Burned/redeemed inventory could conceal an execution.
         # Require two full inventory/trade checks, close together for an
         # expired sports DELAYED response and at the normal cadence otherwise.
