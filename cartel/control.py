@@ -72,6 +72,12 @@ class InstanceControl:
         self._failed_commands = set()
         self.history_generation = int(getattr(guard, "history_generation", 0))
         self.stopped = bool(self.marker.get("stopped", False))
+        # Older builds only persisted `stopped` plus an applied command ID.
+        # Since RESET always resumes trading, that legacy state represents an
+        # acknowledged STOP and can safely authorize a START.
+        self.confirmed_stop = bool(self.marker.get("confirmedStop", False) or
+            (self.stopped and any(item.get("status") == "applied"
+                                  for item in self.marker.get("commands", {}).values())))
         if self.marker.get("historyResetPending"):
             self.telemetry.history_reset_pending = True
         if self.stopped:
@@ -136,7 +142,7 @@ class InstanceControl:
             self.guard.update_history_generation(value)
             self._write_marker()
 
-    def _ack(self, command, status, error=None):
+    def _ack(self, command, status, error=None, *, preserve_generation=False):
         command_id = command["commandId"]
         cache_key=(command_id,status)
         if cache_key in self._ack_attempted:
@@ -145,7 +151,7 @@ class InstanceControl:
         self._ack_attempted.add(cache_key)
         self._ack_results[cache_key] = result if isinstance(result, dict) else {}
         generation = result.get("historyGeneration") if isinstance(result, dict) else None
-        if generation is not None:
+        if generation is not None and not preserve_generation:
             self._set_generation(generation)
         return result
 
@@ -202,7 +208,7 @@ class InstanceControl:
             return False
         return (command.get("instanceNo") == instance_no
                 and not isinstance(command.get("instanceNo"), bool)
-                and command.get("command") in {"STOP", "RESET"}
+                and command.get("command") in {"STOP", "RESET", "START"}
                 and isinstance(command.get("targetGeneration"), int)
                 and not isinstance(command.get("targetGeneration"), bool)
                 and command.get("targetGeneration") >= 0)
@@ -221,6 +227,12 @@ class InstanceControl:
             if prior.get("status") == "reset_cleared" and isinstance(prior.get("command"), dict):
                 self._reset(prior["command"], prior)
                 return
+            if prior.get("status") == "stop_paused" and isinstance(prior.get("command"), dict):
+                self._finish_stop_ack(prior["command"])
+                return
+            if prior.get("status") == "start_resumed" and isinstance(prior.get("command"), dict):
+                self._finish_start_ack(prior["command"])
+                return
         for command in self.guard.commands:
             if not self._valid_command(command, self.instance_no):
                 continue
@@ -228,7 +240,8 @@ class InstanceControl:
                 return
             if command["targetGeneration"] < self.history_generation:
                 try:
-                    self._ack(command, "failed", "Stale history generation")
+                    self._ack(command, "failed", "Stale history generation",
+                              preserve_generation=command["command"] == "START")
                 except Exception:
                     pass
                 return
@@ -238,20 +251,27 @@ class InstanceControl:
                 if command_id in self._ack_attempted:
                     return
                 try:
-                    self._ack(command, "applied")
+                    self._ack(command, "applied",
+                              preserve_generation=command["command"] == "START")
                 except Exception:
                     return
                 return
             if prior.get("status") == "failed":
                 try:
-                    self._ack(command, "failed", prior.get("error", "Command previously failed"))
+                    self._ack(command, "failed", prior.get("error", "Command previously failed"),
+                              preserve_generation=command["command"] == "START")
                 except Exception:
                     return
                 return
             if command["command"] == "STOP":
                 self._stop(command)
-            else:
+            elif command["command"] == "RESET":
                 self._reset(command, prior)
+            else:
+                if prior.get("status") == "start_resumed":
+                    self._finish_start_ack(command)
+                else:
+                    self._start(command)
             return
 
     def _stop(self, command):
@@ -265,12 +285,53 @@ class InstanceControl:
             self._save_marker()
             return
         self.bot.store.save()
+        self.marker.setdefault("commands", {})[command["commandId"]] = {
+            "status": "stop_paused", "command": dict(command)}
+        self._save_marker()
+        self._finish_stop_ack(command)
+
+    def _finish_stop_ack(self, command):
+        """Persist STOP confirmation only after the server accepted its ACK."""
         try:
             self._ack(command, "applied")
         except Exception:
             self._save_marker()
             return
-        self.marker.setdefault("commands", {})[command["commandId"]] = {"status": "applied"}
+        self.confirmed_stop = True
+        self.marker.setdefault("commands", {})[command["commandId"]] = {
+            "status": "applied", "command": dict(command)}
+        self._save_marker()
+
+    def _start(self, command):
+        if not self.stopped or not self.confirmed_stop:
+            self._fail_command(command, "START requires a previously confirmed STOP")
+            return
+        # STOP should already have drained all submitted work. Reconcile once
+        # more and wait rather than resuming while an order or tick is active.
+        if getattr(self.bot, "busy", False) or self.bot.active():
+            try:
+                self.bot.tick(force=True)
+            except Exception:
+                pass
+            if getattr(self.bot, "busy", False) or self.bot.active():
+                return
+        self.bot.store.save()
+        self.bot.resume_trading()
+        self.stopped = False
+        self.confirmed_stop = False
+        self.marker.setdefault("commands", {})[command["commandId"]] = {
+            "status": "start_resumed", "command": dict(command)}
+        self._save_marker()
+        self._finish_start_ack(command)
+
+    def _finish_start_ack(self, command):
+        """Finish a START acknowledgement after a crash-safe local resume."""
+        try:
+            self._ack(command, "applied", preserve_generation=True)
+        except Exception:
+            return
+        self.marker.setdefault("commands", {})[command["commandId"]] = {
+            "status": "applied", "command": dict(command)}
         self._save_marker()
 
     def _reset(self, command, prior):
@@ -314,6 +375,7 @@ class InstanceControl:
             return
         self.marker.setdefault("commands", {})[command_id] = {"status": "applied"}
         self.stopped = False
+        self.confirmed_stop = False
         self.bot.resume_trading()
         if self.after_resume:
             self.after_resume()
@@ -336,3 +398,16 @@ class InstanceControl:
             return
         self._failed_commands.add(command["commandId"])
         self.telemetry.reset_pending = False
+
+    def _fail_command(self, command, error):
+        """Persist and acknowledge a safe command failure without side effects."""
+        command_id = command["commandId"]
+        try:
+            self._ack(command, "failed", error,
+                      preserve_generation=command.get("command") == "START")
+        except Exception:
+            return
+        self._failed_commands.add(command_id)
+        self.marker.setdefault("commands", {})[command_id] = {
+            "status": "failed", "command": dict(command), "error": str(error)[:160]}
+        self._save_marker()

@@ -220,7 +220,7 @@ def apply_instance_config(config, remote):
         command = item.get("command")
         target_generation = item.get("targetGeneration")
         if (isinstance(command_instance, bool) or not isinstance(command_instance, int)
-                or command_instance < 1 or command not in {"STOP", "RESET"}
+                or command_instance < 1 or command not in {"STOP", "RESET", "START"}
                 or isinstance(target_generation, bool) or not isinstance(target_generation, int)
                 or target_generation < 0):
             raise LicenseError("License API returned an invalid instance command")
