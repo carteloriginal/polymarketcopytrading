@@ -272,14 +272,47 @@ class SignalWatch:
         self.ignore_terminal_signal(signal,'market already settled')
         return True
 
-    def ignore_activity_predating_close(self,signal,signal_at):
-        """Do not re-open market lookup for source activity older than our close."""
+    def ignore_activity_predating_close(self,signal,signal_at,rows=None):
+        """Silently discard old source exposure after our matching position closed.
+
+        Event slugs are not always stable across activity, Gamma, and the local
+        journal. Match by condition/token as well as event key so an old source
+        holding cannot make us look up a closed market again after our position
+        was sold.
+        """
         try:activity_at=float(signal_at or 0)
         except (TypeError,ValueError):return False
         if activity_at<=0:return False
         _,event=signal
         state=self.bot.store.state
         history=list(state.get('positions',{}).values())+list(state.get('closed_positions',[]))
+        terminal=[position for position in history
+                  if position.get('status') in ('sold','settled','closed','resolved')]
+
+        def condition(value):
+            return str(value or '').split('|',1)[0].lower()
+
+        matched_rows=[row for row in (rows or []) if isinstance(row,dict)]
+        if matched_rows:
+            # Every still-open source token must have a matching local closed
+            # lot, and its last source BUY must predate that close. A genuinely
+            # new BUY in the same market remains eligible for copying.
+            row_matches=[]
+            for row in matched_rows:
+                cid=condition(row.get('conditionId') or row.get('condition_id'))
+                token=str(row.get('asset') or row.get('token_id') or '')
+                try:buy_at=float(row.get('_activity_last_buy_at') or activity_at)
+                except (TypeError,ValueError):buy_at=activity_at
+                close=max((max(float(position.get(field) or 0) for field in
+                               ('sold_at','settled_at','closed_at','account_reconciled_at'))
+                           for position in terminal
+                           if condition(position.get('condition'))==cid
+                           and str(position.get('token') or '')==token),default=0.)
+                row_matches.append(bool(cid and token and close and buy_at<=close))
+            if row_matches and all(row_matches):
+                self.ignore_terminal_signal(signal,'source activity predates matching local position close')
+                return True
+
         for position in history:
             if str(position.get('event_key') or '')!=str(event):continue
             if position.get('status') not in ('sold','settled','closed','resolved'):continue
@@ -542,6 +575,13 @@ class SignalWatch:
         from .copy import candidate
         from .events import enter_event
         wallet,event=signal;bot=self.bot
+        # A manual exit is an explicit stop for the whole event. An in-flight
+        # history request may finish after the exit, so check again here before
+        # rebuilding proofs, querying market data, or emitting a SKIP.
+        if event in bot.store.state.get('manual_event_exits',{}):
+            self.mark_skipped(signal,'manual exit')
+            self.record(signal,'manual_exit',quiet=True)
+            return
         self.refresh_proof_and_reopen_new_buys(wallet,event,rows)
         expire_cash=getattr(bot,'expire_deferred_cash_entry',None)
         if callable(expire_cash) and expire_cash(event):return
@@ -551,7 +591,7 @@ class SignalWatch:
             return
         bot.store.state['entry_candidates']=[r for r in bot.store.state.get('entry_candidates',[]) if r.get('event_key')!=event]
         if self.ignore_settled_signal(signal):return
-        if self.ignore_activity_predating_close(signal,at):return
+        if self.ignore_activity_predating_close(signal,at,rows):return
         if not name or not bot.c['_fresh_entries'].allowed(wallet,event):self.record(signal,'signal_expired_or_revoked');return
         if bot.active_event({'event_key':event}):
             # A delayed history result can complete after our position opens.
