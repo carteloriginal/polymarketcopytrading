@@ -12,6 +12,7 @@ import signal
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -200,6 +201,33 @@ def apply_instance_config(config, remote):
     config["copy_event_combinations"] = copy_combos
     config["_server_assigned_ratio"] = True
     config["_license_config_updated_at"] = remote.get("updatedAt")
+    generation = remote.get("historyGeneration", 0)
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+        raise LicenseError("License API returned an invalid history generation")
+    raw_commands = remote.get("commands", [])
+    if not isinstance(raw_commands, list) or len(raw_commands) > 100:
+        raise LicenseError("License API returned invalid instance commands")
+    commands = []
+    for item in raw_commands:
+        if not isinstance(item, dict):
+            raise LicenseError("License API returned an invalid instance command")
+        command_id = item.get("commandId")
+        try:
+            parsed_id = uuid.UUID(str(command_id))
+        except (ValueError, TypeError, AttributeError):
+            raise LicenseError("License API returned an invalid command ID") from None
+        command_instance = item.get("instanceNo")
+        command = item.get("command")
+        target_generation = item.get("targetGeneration")
+        if (isinstance(command_instance, bool) or not isinstance(command_instance, int)
+                or command_instance < 1 or command not in {"STOP", "RESET"}
+                or isinstance(target_generation, bool) or not isinstance(target_generation, int)
+                or target_generation < 0):
+            raise LicenseError("License API returned an invalid instance command")
+        commands.append({"commandId": str(parsed_id), "instanceNo": command_instance,
+                         "command": command, "targetGeneration": target_generation})
+    config["history_generation"] = generation
+    config["commands"] = commands
     return config
 
 
@@ -207,7 +235,7 @@ class LicenseSession:
     """Owns one process UUID, its numbered lease, and its heartbeat thread."""
 
     def __init__(self, instance_no, key=None, *, base_url=BASE_URL, config_url=CONFIG_URL,
-                 post=None, get=None):
+                 post=None, get=None, control_post=None):
         if isinstance(instance_no, bool) or not isinstance(instance_no, int) or instance_no < 1:
             raise LicenseError("instance_no must be a positive integer")
         self.instance_no = instance_no
@@ -222,6 +250,9 @@ class LicenseSession:
         self._config_http_session = _config_session() if get is None else None
         self._post = post or self._http_session.post
         self._get = get or self._config_http_session.get
+        self._control_post = (control_post or
+                              (self._config_http_session.post if self._config_http_session
+                               else self._post))
         self._stop = threading.Event()
         self._lock = threading.RLock()
         self._token_refresh_lock = threading.Lock()
@@ -248,6 +279,77 @@ class LicenseSession:
     def access_token(self):
         with self._lock:
             return self._access_token
+
+    @property
+    def history_generation(self):
+        with self._lock:
+            return int((self._server_config or {}).get("historyGeneration", 0))
+
+    @property
+    def commands(self):
+        with self._lock:
+            return list((self._server_config or {}).get("commands", []))
+
+    def refresh_instance_config(self):
+        """Fetch current settings without renewing or logging the license key."""
+        remote = self._request_instance_config()
+        validated = apply_instance_config({}, remote)
+        with self._lock:
+            current = self._server_config or {}
+            updated = dict(remote)
+            updated["historyGeneration"] = validated["history_generation"]
+            updated["commands"] = validated["commands"]
+            self._server_config = updated
+            self._config_until = time.time() + OFFLINE_GRACE_SECONDS
+        return dict(updated)
+
+    def acknowledge_command(self, command_id, status, error=None):
+        """Acknowledge one validated instance command using the config API key."""
+        if status not in {"applied", "failed"}:
+            raise ValueError("invalid command acknowledgement status")
+        payload = {"instanceNo": self.instance_no, "commandId": str(command_id),
+                   "status": status}
+        if status == "failed":
+            safe_error = " ".join(str(error or "Command failed").split())[:160]
+            payload["error"] = safe_error or "Command failed"
+        parts = urlsplit(self.config_url)
+        path = parts.path.rstrip("/")
+        if not path.endswith("/config"):
+            raise LicenseError("Robot config URL cannot be used for command acknowledgements")
+        ack_url = urlunsplit((parts.scheme, parts.netloc,
+                              path[:-len("/config")] + "/control/ack", "", ""))
+        try:
+            response = self._control_post(
+                ack_url, json=payload, timeout=(5, 10),
+                headers={"Accept": "application/json", "Authorization": f"Bearer {self.key}"}
+            )
+        except requests.RequestException as exc:
+            raise _TemporaryConfigError(type(exc).__name__) from None
+        if response.status_code == 429 or response.status_code >= 500:
+            raise _TemporaryConfigError(f"ack HTTP {response.status_code}")
+        if response.status_code not in (200, 201, 204):
+            raise LicenseError(f"Robot control acknowledgement rejected (HTTP {response.status_code})")
+        result = {}
+        if response.status_code != 204:
+            try:
+                result = response.json()
+            except (ValueError, requests.exceptions.JSONDecodeError):
+                result = {}
+        generation = result.get("historyGeneration") if isinstance(result, dict) else None
+        if generation is not None:
+            if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+                raise LicenseError("Robot control acknowledgement returned an invalid generation")
+            with self._lock:
+                self._server_config = dict(self._server_config or {})
+                self._server_config["historyGeneration"] = generation
+        return result if isinstance(result, dict) else {}
+
+    def update_history_generation(self, generation):
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise LicenseError("Invalid history generation")
+        with self._lock:
+            self._server_config = dict(self._server_config or {})
+            self._server_config["historyGeneration"] = generation
 
     def refresh_access_token(self):
         """Renew the short-lived telemetry token after an authorization rejection."""
@@ -401,7 +503,8 @@ class LicenseSession:
             if not initial and self._server_config is not None:
                 changed = {key for key in set(remote) | set(self._server_config)
                            if key != "updatedAt" and remote.get(key) != self._server_config.get(key)}
-                source_assignment_fields={"trader","traders","assignedTraders"}
+                source_assignment_fields={"trader","traders","assignedTraders",
+                                          "commands","historyGeneration"}
                 if changed and not changed <= source_assignment_fields:
                     self._fatal = "Server instance configuration changed; restart this robot to apply it"
                     self._active = False

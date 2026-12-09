@@ -13,6 +13,8 @@ logs/
 *.sqlite3
 *.db
 .runtime-id
+.cartel-control-*.json
+.logs.lock
 
 # Python environments and generated files
 .venv/

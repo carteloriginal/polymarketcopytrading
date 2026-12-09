@@ -19,6 +19,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import shutil
 import sys
+import threading
 import time
 
 from .api import PublicAPI, number, MarketUnavailable, StaleBook, positions_pagewalk
@@ -896,6 +897,7 @@ def matched_fills(order, trades):
 
 class LiveCopier(Copier):
     def __init__(self,c,api,store,gateway):
+        self._trade_gate=threading.RLock();self._control_paused=False
         self.gateway=gateway;self.busy=True;self.last_tick=0;self.execution_errors=self.new_errors()
         self.groups={};self.groups_at=0;self.account_ok=False;self.foreign_tokens=set();self.foreign_reserve=0.
         self.foreign_buy_order_count=0
@@ -914,6 +916,15 @@ class LiveCopier(Copier):
     def prune_excluded_positions(self):
         # Real assets cannot be erased/refunded by config edits.
         return
+
+    def pause_trading(self):
+        """Block new executions after any operation already holding the gate ends."""
+        with self._trade_gate:
+            self._control_paused=True
+
+    def resume_trading(self):
+        with self._trade_gate:
+            self._control_paused=False
 
     def active(self,cid=None):
         return [o for o in self.store.state.get('live_orders',{}).values()
@@ -960,6 +971,11 @@ class LiveCopier(Copier):
         return True
 
     def execute_event(self,rows,key,adding=False):
+        with self._trade_gate:
+            if self._control_paused:return
+            return self._execute_event_locked(rows,key,adding)
+
+    def _execute_event_locked(self,rows,key,adding=False):
         previous=self.busy;self.busy=True
         rows=list(rows)
         self._attempt_ask_anchors={}
@@ -2231,9 +2247,11 @@ class LiveCopier(Copier):
         return True
 
     def execute(self,kind,data):
-        previous=self.busy;self.busy=True
-        try:return self._execute(kind,data)
-        finally:self.busy=previous
+        with self._trade_gate:
+            if self._control_paused:return
+            previous=self.busy;self.busy=True
+            try:return self._execute(kind,data)
+            finally:self.busy=previous
 
     def _execute(self,kind,data):
         guard=self.c.get('_license_guard')
@@ -2583,6 +2601,29 @@ class LiveCopier(Copier):
         if self.busy or (not force and time.time()-self.last_tick<5):return
         self.busy=True;self.last_tick=time.time()
         try:
+            if self._control_paused:
+                # STOP keeps reconciliation alive, but does not scan sources or
+                # create fresh orders. Cancel real orders and discard only
+                # locally prepared, never-submitted event intents.
+                for order in list(self.active()):
+                    try:
+                        if order.get('event_unsubmitted'):
+                            self.persist_order(order,done=True,event_unsubmitted=False)
+                            if order['condition'] in self.pending():
+                                self.store.commit('CANCEL_PENDING',dict(condition=order['condition'],
+                                    reason='instance stopped'))
+                            continue
+                        self.persist_order(order,cancel_requested=True,
+                            cancel_reason='server STOP command')
+                        self.sync_order(self.store.state['live_orders'][order['id']])
+                    except Exception as exc:
+                        self.execution_errors.append('LIVE stop reconcile: '+str(exc)[:180])
+                try:self.account()
+                except Exception as exc:
+                    self.account_ok=False
+                    self.execution_errors.append('LIVE stop account: '+str(exc)[:180])
+                self.store.save()
+                return
             # The license heartbeat can deliver a revised source assignment.
             # Apply it before any fresh-signal checks in this trading cycle.
             self.refresh_assigned_traders()
@@ -2930,6 +2971,12 @@ class LiveCopier(Copier):
             self.busy=False
 
     def cycle(self):
+        if self._control_paused:
+            self.last['errors']=self.new_errors()
+            self.tick(force=True)
+            list.extend(self.last.setdefault('errors',[]),self.execution_errors)
+            self.execution_errors=self.new_errors()
+            return
         if getattr(self,'signal_watch',None):
             # Dedicated watches validate fresh entries and reconcile source
             # activity; a full-wallet census adds no trading information.
@@ -3025,7 +3072,7 @@ def run_live(c,once=False,check=False):
         cash=gateway.balance();orders=gateway.open_orders()
         print(f'COPY LIVE check: wallet {gateway.wallet}; collateral balance ${gateway.collateral_balance:.2f}; allowance ${gateway.collateral_allowance:.2f}; available ${cash:.2f}; signature type {os.environ.get("POLYMARKET_SIGNATURE_TYPE","0")}; open orders {len(orders)}; no orders submitted')
         return 0
-    from .paths import LOGS_DIR
+    from .paths import BOT_ROOT,LOGS_DIR
     with instance_lock(LOGS_DIR):
         store=LiveStore(LOGS_DIR,0)
         api=PublicAPI();bot=LiveCopier(c,api,store,gateway)
@@ -3036,13 +3083,23 @@ def run_live(c,once=False,check=False):
             from .telemetry import TelemetryPublisher
             bot.telemetry=TelemetryPublisher(store,c['_license_guard'],gateway)
         from .source_watch import SourceWatch
-        bot.source_watch=SourceWatch(bot,c.get('source_watch_seconds',120))
         from .signal_watch import SignalWatch
-        bot.signal_watch=SignalWatch(bot)
         from .activity_watch import ActivityWatch
-        bot.activity_watch=ActivityWatch(bot)
-        bot.activity_watch.service()
-        bot.source_watch.service() # Start targeted reads before the full scan.
+        def start_watchers(*,run=True):
+            bot.source_watch=SourceWatch(bot,c.get('source_watch_seconds',120))
+            bot.signal_watch=SignalWatch(bot)
+            bot.activity_watch=ActivityWatch(bot)
+            if run:
+                bot.activity_watch.service()
+                bot.source_watch.service() # Start targeted reads before the full scan.
+        def close_watchers(*,wait=False):
+            for name in ('activity_watch','source_watch','signal_watch'):
+                watcher=getattr(bot,name,None)
+                if watcher:
+                    try:watcher.close(wait=wait)
+                    except TypeError:watcher.close()
+                    setattr(bot,name,None)
+        start_watchers()
         if redeem_warning:bot.execution_errors.append(redeem_warning)
         if backend:
             bot.redeemer=RedemptionManager(store,backend,c)
@@ -3081,14 +3138,61 @@ def run_live(c,once=False,check=False):
         for error in bot.execution_errors:log.warning(localize(error))
         sdk_logger=logging.getLogger('py_clob_client_v2.http_helpers.helpers')
         post_only_filter=ExpectedPostOnlyFilter(log,bot);sdk_logger.addFilter(post_only_filter)
+        control=None
+        if getattr(bot,'telemetry',None) and c.get('_license_guard'):
+            from .control import InstanceControl
+            def prepare_reset():
+                close_watchers(wait=True)
+            def reset_runtime():
+                nonlocal store,handler
+                store=LiveStore(LOGS_DIR,0)
+                store.commit('LIVE_BIND',dict(wallet=gateway.wallet))
+                bot.store=store
+                bot.last=dict(counts={},scanned_at=0)
+                bot.busy=False;bot.last_tick=0;bot.account_ok=False
+                bot.execution_errors=bot.new_errors()
+                bot.groups={};bot.groups_at=0;bot.fast_source_groups={}
+                bot.trader_source_snapshots={}
+                bot.foreign_tokens=set();bot.foreign_reserve=0.
+                bot.foreign_buy_order_count=0;bot.remote_orders={}
+                bot.missing_order_ids=set();bot.active_event_balance_wait=False
+                bot._source_registry_checked_at=0
+                bot._active_copy_source_wallets={}
+                if getattr(bot,'redeemer',None):bot.redeemer.store=store
+                bot.telemetry.store=store
+                bot.telemetry.ack_pending=[]
+                bot.telemetry._inventory_cache={}
+                bot.telemetry.last_sent=0.
+                store.telemetry_due=True
+                log.removeHandler(handler);handler.close()
+                runtime_path=store.root/'runtime.log'
+                handler=RotatingFileHandler(runtime_path,maxBytes=2_000_000,backupCount=1)
+                handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+                log.addHandler(handler)
+                start_watchers(run=False)
+                return bot
+            def reload_settings():
+                from .license import apply_instance_config
+                remote=c['_license_guard'].refresh_instance_config()
+                apply_instance_config(c,remote)
+                bot.refresh_assigned_traders()
+            def after_resume():
+                bot.activity_watch.service()
+                bot.source_watch.service()
+            control=InstanceControl(bot,c['_license_guard'],bot.telemetry,LOGS_DIR,
+                reset_runtime=reset_runtime,reload_settings=reload_settings,
+                prepare_reset=prepare_reset,after_resume=after_resume)
+            bot.telemetry.on_generation=control._set_generation
         try:
             while True:
                 progress.update(start=time.monotonic(),requests=0)
                 show_progress(force=True)
+                if control:control.process_one()
                 try:bot.cycle()
                 except Exception as exc:
                     bot.last=dict(errors=bot.new_errors(),counts={},scanned_at=time.time())
                     bot.last['errors'].append('LIVE cycle: '+str(exc))
+                if control:control.process_one()
                 size=shutil.get_terminal_size((180,44));tty=sys.stdout.isatty()
                 output=render(store,c,bot.last,0,size.lines if tty else None,size.columns,color=tty,hyperlinks=tty)
                 print(dashboard.frame(output,size.columns,size.lines) if tty else output,end='' if tty else '\n',flush=True)
@@ -3096,15 +3200,14 @@ def run_live(c,once=False,check=False):
                 wake=time.monotonic()+c['poll_seconds']
                 while time.monotonic()<wake:
                     bot.tick();show_progress()
+                    if control:control.process_one()
                     time.sleep(min(1,max(0,wake-time.monotonic())))
         except KeyboardInterrupt:
             print('\nStopping: cancelling this copy bot\'s outstanding orders...')
         finally:
             funder_reporter.stop()
             print(dashboard.close(),end='',flush=True)
-            if getattr(bot,'activity_watch',None):bot.activity_watch.close()
-            bot.source_watch.close()
-            if getattr(bot,'signal_watch',None):bot.signal_watch.close()
+            close_watchers(wait=False)
             for o in list(bot.active()):
                 try:bot.cancel(o['condition'])
                 except Exception as exc:log.error('Shutdown cancellation pending: %s',localize(exc))

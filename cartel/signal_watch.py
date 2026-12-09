@@ -221,8 +221,8 @@ class SignalWatch:
                     reason=str(action.get('skip_reason') or 'previously skipped')[:300]))
                 skipped=self.bot.store.state.get('skipped_source_events',{})
 
-    def close(self):
-        self.pool.shutdown(wait=False,cancel_futures=True)
+    def close(self, wait=False):
+        self.pool.shutdown(wait=wait,cancel_futures=True)
 
     def event_order_in_progress(self,event):
         """Return true when this event already has a pending entry attempt."""

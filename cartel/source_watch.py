@@ -21,8 +21,8 @@ class SourceWatch:
         self.targets={};self.failures=set();self.busy=False
         self.processed_owners=set()
 
-    def close(self):
-        self.pool.shutdown(wait=False,cancel_futures=True)
+    def close(self, wait=False):
+        self.pool.shutdown(wait=wait,cancel_futures=True)
 
     def service(self):
         bot=self.bot

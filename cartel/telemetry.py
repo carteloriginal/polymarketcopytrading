@@ -58,6 +58,10 @@ class TelemetryPublisher:
         self.interval=20.
         self.in_flight=False
         self.lock=threading.Lock()
+        self._idle=threading.Condition(self.lock)
+        self.reset_pending=False
+        self.history_reset_pending=False
+        self.on_generation=None
         self.ack_pending=[]
         self._inventory_cache={}
         self._inventory_cache_seconds=35.
@@ -100,10 +104,11 @@ class TelemetryPublisher:
                 "NETWORK: временная ошибка соединения")
         else:
             message=self._localized_status(english,russian)
-        self.guard.set_runtime_status(message,source="telemetry")
+        self._set_runtime_status(message)
         signature=f"{category}|{detail}"
         now=time.time()
-        if signature!=self._last_failure_signature or now-self._last_failure_at>=60:
+        if (signature!=getattr(self,"_last_failure_signature",None) or
+                now-getattr(self,"_last_failure_at",0)>=60):
             getattr(self,"error_logger",lambda _:None)(
                 f"TELEMETRY {category} | {detail} | queuedEvents={queued}")
             self._last_failure_signature=signature
@@ -286,10 +291,17 @@ class TelemetryPublisher:
 
     def publish(self, *, force=False, snapshot_error=None):
         now=time.time()
+        commands=getattr(self.guard,"commands",[])
+        server_reset_pending=any(isinstance(item,dict)
+            and item.get("command")=="RESET"
+            and item.get("instanceNo")==getattr(self.guard,"instance_no",None)
+            for item in commands)
         with self.lock:
             acknowledgements=self.ack_pending
             self.ack_pending=[]
             busy=self.in_flight
+            reset_pending=getattr(self,"reset_pending",False)
+        if reset_pending or server_reset_pending:return False
         if acknowledgements:
             self.store.commit("TELEMETRY_ACK",{"eventIds":sorted(set(acknowledgements))})
         changed=bool(getattr(self.store,"telemetry_due",False))
@@ -369,18 +381,35 @@ class TelemetryPublisher:
             # Remove invalid legacy notifications from durable state; any
             # corresponding confirmed SELL remains queued for delivery.
             self.store.commit("TELEMETRY_ACK",{"eventIds":sorted(set(discarded))})
-        body={"instanceNo":self.guard.instance_no,"events":pending}
+        body={"instanceNo":self.guard.instance_no,"events":pending,
+              "historyGeneration":int(getattr(self.guard,"history_generation",0))}
+        with self.lock:
+            history_reset=getattr(self,"history_reset_pending",False)
+        if history_reset:body["historyReset"]=True
         account_state={"cash":state.get("cash"),"cashAt":state.get("cash_checked_at"),
                        "portfolio":state.get("account_portfolio_value"),
                        "portfolioAt":state.get("account_portfolio_checked_at")}
         self.store.telemetry_due=False
-        with self.lock:self.in_flight=True
+        with self.lock:
+            # RESET can arrive while the event body is being prepared. Reserve
+            # the send atomically with the reset gate so no stale body crosses
+            # the boundary after the reset has begun.
+            current_commands=getattr(self.guard,"commands",[])
+            reset_now=any(isinstance(item,dict)
+                and item.get("command")=="RESET"
+                and item.get("instanceNo")==getattr(self.guard,"instance_no",None)
+                for item in current_commands)
+            if getattr(self,"reset_pending",False) or reset_now or self.in_flight:
+                self.store.telemetry_due=True
+                return False
+            self.in_flight=True
         threading.Thread(target=self._send,args=(body,token,account_state,snapshot_error),
                          name="robot-telemetry",daemon=True).start()
         return True
 
     def _send(self, body, token, account_state, snapshot_error):
         queued=len(body.get("events",[]))
+        info_logger=getattr(self,"info_logger",logging.getLogger("cartel.live").info)
         snapshot_started=time.monotonic()
         snapshot_problem=snapshot_error
         try:
@@ -394,7 +423,7 @@ class TelemetryPublisher:
                     body["snapshotError"]=self._safe_snapshot_error(exc)
                     snapshot_problem=exc
             positions=body.get("positions") if isinstance(body.get("positions"),list) else []
-            self.info_logger(
+            info_logger(
                 "TELEMETRY snapshot | snapshotAt=%s positions=%d queuedEvents=%d buildSeconds=%.2f snapshotError=%s",
                 body.get("snapshotAt"),len(positions),queued,
                 time.monotonic()-snapshot_started,bool(body.get("snapshotError")))
@@ -404,11 +433,12 @@ class TelemetryPublisher:
             current_token=getattr(self.guard,"access_token",None) or token
             headers={"Authorization":"Bearer "+current_token,"Accept":"application/json",
                      "Origin":METRICS_URL.split('/api/',1)[0]}
-            response=self.session.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
+            transport=getattr(self,"session",requests)
+            response=transport.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
             if response.status_code==401:
                 current_token=self.guard.refresh_access_token()
                 headers["Authorization"]="Bearer "+current_token
-                response=self.session.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
+                response=transport.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
             if response.status_code==200:
                 if snapshot_problem:
                     kind,connection=self._connection_kind(snapshot_problem)
@@ -425,10 +455,10 @@ class TelemetryPublisher:
                             f"Снимок телеметрии недоступен ({safe_error}); события сделок могут быть отправлены",
                             queued=queued)
                 else:
-                    self.guard.set_runtime_status("",source="telemetry")
+                    self._set_runtime_status("")
                 try:result=response.json()
                 except (ValueError,TypeError) as exc:
-                    self.info_logger("TELEMETRY response | HTTP 200 | invalid JSON (%s)",type(exc).__name__)
+                    info_logger("TELEMETRY response | HTTP 200 | invalid JSON (%s)",type(exc).__name__)
                     self._report_failure("invalid_response",type(exc).__name__,
                         f"Telemetry server returned an invalid response ({type(exc).__name__})",
                         f"Сервер телеметрии вернул некорректный ответ ({type(exc).__name__})",
@@ -445,7 +475,7 @@ class TelemetryPublisher:
                     elif isinstance(value,str) and __import__('re').fullmatch(r'[A-Za-z0-9_.-]{1,80}',value):
                         response_summary[key]=value
                 response_summary["acceptedEventIds"]=accepted_ids
-                self.info_logger("TELEMETRY response | HTTP 200 | %s",response_summary)
+                info_logger("TELEMETRY response | HTTP 200 | %s",response_summary)
                 if not body.get("snapshotError") and isinstance(body.get("positions"),list):
                     positions={}
                     for position in body["positions"]:
@@ -460,11 +490,19 @@ class TelemetryPublisher:
                     }
                 if isinstance(accepted,list):
                     with self.lock:self.ack_pending.extend(x for x in accepted_ids)
+                generation=result.get("historyGeneration") if isinstance(result,dict) else None
+                if generation is not None:
+                    self.guard.update_history_generation(generation)
+                    if self.on_generation:self.on_generation(generation)
+                if body.get("historyReset") and result.get("snapshotAccepted") is True:
+                    with self.lock:self.history_reset_pending=False
             else:
                 hint=''
                 safe_response={"httpStatus":response.status_code}
                 try:
-                    error=response.json().get('error')
+                    response_data=response.json()
+                    error=(response_data.get('error') or response_data.get('code')
+                           if isinstance(response_data,dict) else None)
                     if isinstance(error,dict):error=error.get('code')
                     if isinstance(error,str) and __import__('re').fullmatch(r'[A-Za-z0-9_.-]{1,80}',error):
                         # API errors are safe diagnostics; never print request headers or tokens.
@@ -472,7 +510,24 @@ class TelemetryPublisher:
                         safe_response["errorCode"]=error
                 except (ValueError,AttributeError):
                     pass
-                self.info_logger("TELEMETRY response | %s",safe_response)
+                info_logger("TELEMETRY response | %s",safe_response)
+                if (response.status_code==409 and
+                        safe_response.get("errorCode")=="HISTORY_GENERATION_MISMATCH"):
+                    try:
+                        refreshed=self.guard.refresh_instance_config()
+                        generation=int(refreshed.get("historyGeneration",0))
+                        self._discard_queued_events()
+                        self.guard.update_history_generation(generation)
+                        if self.on_generation:self.on_generation(generation)
+                        info_logger("TELEMETRY generation refreshed | historyGeneration=%s; stale events discarded",
+                                    generation)
+                    except Exception as exc:
+                        self._report_failure("generation_refresh",type(exc).__name__,
+                            "Telemetry history generation refresh failed; stale events discarded",
+                            "Не удалось обновить поколение истории телеметрии; старые события удалены",
+                            queued=queued)
+                        self._discard_queued_events()
+                    return
                 suffix=f"; {hint.lstrip('; ')}" if hint else ""
                 if response.status_code==401:
                     detail=f"HTTP 401{suffix}"
@@ -534,7 +589,49 @@ class TelemetryPublisher:
                 f"Telemetry send failed ({detail}); snapshot not accepted; {queued} events queued",
                 f"Ошибка отправки телеметрии ({detail}); снимок не принят; в очереди {queued} событий",queued=queued)
         finally:
-            with self.lock:self.in_flight=False
+            with self.lock:
+                self.in_flight=False
+                idle=getattr(self,"_idle",None)
+                if idle is not None:idle.notify_all()
+
+    def _discard_queued_events(self):
+        events=list(self.store.state.get("telemetry_events",[]))
+        ids=sorted({item.get("eventId") for item in events
+                    if isinstance(item,dict) and isinstance(item.get("eventId"),str)})
+        if ids:self.store.commit("TELEMETRY_ACK",{"eventIds":ids})
+        with self.lock:self.ack_pending=[]
+
+    def _set_runtime_status(self, message):
+        try:self.guard.set_runtime_status(message,source="telemetry")
+        except TypeError:self.guard.set_runtime_status(message)
+
+    def pause_for_reset(self):
+        with self.lock:self.reset_pending=True
+
+    def wait_idle(self, timeout=0):
+        deadline=time.monotonic()+max(0,float(timeout))
+        with self._idle:
+            while self.in_flight:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:return False
+                self._idle.wait(remaining)
+            return True
+
+    def resume_after_reset(self, generation=None):
+        if generation is not None:self.guard.update_history_generation(generation)
+        with self.lock:
+            self.ack_pending=[]
+            self._inventory_cache.clear()
+            self.history_reset_pending=False
+            self.reset_pending=False
+
+    def mark_manual_history_reset(self):
+        with self.lock:self.reset_pending=True
+        self._discard_queued_events()
+        with self.lock:
+            self.history_reset_pending=True
+            self.reset_pending=False
+        self.store.telemetry_due=True
 
     def _localized_status(self, english, russian):
         from .i18n import current_locale, localize

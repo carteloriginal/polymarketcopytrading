@@ -1,0 +1,338 @@
+"""Safe handling of server-issued per-instance STOP and RESET commands."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+
+
+class ControlError(RuntimeError):
+    """Safe control failure; messages never include request credentials."""
+
+
+def instance_logs_path(bot_root, instance_no):
+    """Derive and validate this installation's log directory locally."""
+    root = Path(bot_root).resolve(strict=True)
+    if isinstance(instance_no, bool) or not isinstance(instance_no, int) or instance_no < 1:
+        raise ControlError("invalid local instance number")
+    candidate = root / "logs"
+    if candidate.is_symlink():
+        raise ControlError("logs directory is a symbolic link")
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != root or resolved.name != "logs":
+        raise ControlError("logs directory escaped the robot installation")
+    if candidate.exists() and not candidate.is_dir():
+        raise ControlError("logs path is not a directory")
+    return resolved
+
+
+def remove_instance_logs(bot_root, instance_no):
+    """Delete only the validated logs directory; reject symlinks before removal."""
+    root = Path(bot_root).resolve(strict=True)
+    logs = instance_logs_path(root, instance_no)
+    if logs.exists():
+        for path in logs.rglob("*"):
+            if path.is_symlink():
+                raise ControlError("logs directory contains a symbolic link")
+        if logs.parent != root or logs.name != "logs":
+            raise ControlError("refusing to remove an unexpected path")
+        shutil.rmtree(logs)
+    logs.mkdir(mode=0o700)
+    return logs
+
+
+class InstanceControl:
+    """Coordinates commands with the live loop and durable telemetry queue."""
+
+    def __init__(self, bot, guard, telemetry, logs_dir, *, reset_runtime, reload_settings=None,
+                 prepare_reset=None, after_resume=None):
+        self.bot = bot
+        self.guard = guard
+        self.telemetry = telemetry
+        self.logs_dir = Path(logs_dir)
+        self.bot_root = self.logs_dir.parent.resolve(strict=True)
+        self.instance_no = guard.instance_no
+        self.reset_runtime = reset_runtime
+        self.reload_settings = reload_settings
+        self.prepare_reset = prepare_reset
+        self.after_resume = after_resume
+        self.marker_path = self.bot_root / f".cartel-control-{self.instance_no}.json"
+        self.marker = self._read_marker()
+        self._marker_lock = threading.RLock()
+        self._logs_identity = self._directory_identity()
+        self._manual_reset_seen = False
+        self._last_marker_save = 0.0
+        self._ack_attempted = set()
+        self._ack_results = {}
+        self._failed_commands = set()
+        self.history_generation = int(getattr(guard, "history_generation", 0))
+        self.stopped = bool(self.marker.get("stopped", False))
+        if self.marker.get("historyResetPending"):
+            self.telemetry.history_reset_pending = True
+        if self.stopped:
+            self.bot.pause_trading()
+        saved_seq = self.marker.get("lastSeq")
+        current_seq = int(self.bot.store.state.get("seq", 0))
+        if (self.marker.get("initialized") and
+                (not self.bot.store.journal.is_file()
+                 or not self.bot.store.state_path.is_file()
+                 or (isinstance(saved_seq, int) and current_seq < saved_seq))):
+            self._mark_manual_reset()
+        self._save_marker()
+
+    def _read_marker(self):
+        try:
+            data = json.loads(self.marker_path.read_text())
+            if (isinstance(data, dict) and data.get("instanceNo") == self.instance_no
+                    and data.get("version") == 1):
+                data.setdefault("commands", {})
+                return data
+        except (FileNotFoundError, OSError, ValueError, TypeError):
+            pass
+        return {"version": 1, "instanceNo": self.instance_no, "commands": {}}
+
+    def _directory_identity(self):
+        try:
+            return self.logs_dir.stat().st_ino, self.logs_dir.stat().st_dev
+        except OSError:
+            return None
+
+    def _save_marker(self):
+        with self._marker_lock:
+            self._write_marker()
+
+    def _write_marker(self):
+        self.marker.update(version=1, instanceNo=self.instance_no,
+                           historyGeneration=self.history_generation,
+                           stopped=self.stopped, initialized=True,
+                           lastSeq=int(self.bot.store.state.get("seq", 0)),
+                           historyResetPending=bool(self.telemetry.history_reset_pending))
+        self.bot_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=self.marker_path.name + ".", dir=self.bot_root)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                json.dump(self.marker, stream, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.marker_path)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+        self._last_marker_save = time.monotonic()
+
+    def _set_generation(self, value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ControlError("server returned an invalid history generation")
+        with self._marker_lock:
+            self.history_generation = value
+            self.guard.update_history_generation(value)
+            self._write_marker()
+
+    def _ack(self, command, status, error=None):
+        command_id = command["commandId"]
+        cache_key=(command_id,status)
+        if cache_key in self._ack_attempted:
+            return self._ack_results.get(cache_key, {})
+        result = self.guard.acknowledge_command(command["commandId"], status, error)
+        self._ack_attempted.add(cache_key)
+        self._ack_results[cache_key] = result if isinstance(result, dict) else {}
+        generation = result.get("historyGeneration") if isinstance(result, dict) else None
+        if generation is not None:
+            self._set_generation(generation)
+        return result
+
+    def _mark_manual_reset(self):
+        if self._manual_reset_seen:
+            return
+        self._manual_reset_seen = True
+        self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.telemetry.mark_manual_history_reset()
+        self.bot.store.journal.touch(mode=0o600, exist_ok=True)
+        self.bot.store.save()
+        self.marker["historyResetPending"] = True
+        self._logs_identity = self._directory_identity()
+        self._save_marker()
+
+    def check_manual_log_clear(self):
+        if self._manual_reset_seen:
+            return False
+        if any(isinstance(item,dict) and item.get("command")=="RESET"
+               and item.get("instanceNo")==self.instance_no for item in self.guard.commands):
+            return False
+        try:
+            missing = (not self.logs_dir.is_dir()
+                       or not self.bot.store.state_path.is_file()
+                       or not self.bot.store.journal.is_file())
+        except OSError:
+            missing = True
+        identity = self._directory_identity()
+        replaced = self._logs_identity is not None and identity != self._logs_identity
+        if missing or replaced:
+            self.telemetry.pause_for_reset()
+        if (missing or replaced or self.telemetry.reset_pending):
+            if not self.telemetry.wait_idle(0):
+                return False
+            self._mark_manual_reset()
+            return True
+        return False
+
+    def heartbeat(self):
+        self.check_manual_log_clear()
+        reset_queued=any(isinstance(item,dict) and item.get("command")=="RESET"
+            and item.get("instanceNo")==self.instance_no for item in self.guard.commands)
+        if (not reset_queued and not self.telemetry.reset_pending
+                and time.monotonic() - self._last_marker_save >= 10):
+            self._save_marker()
+
+    @staticmethod
+    def _valid_command(command, instance_no):
+        if not isinstance(command, dict):
+            return False
+        try:
+            uuid.UUID(str(command.get("commandId")))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return (command.get("instanceNo") == instance_no
+                and not isinstance(command.get("instanceNo"), bool)
+                and command.get("command") in {"STOP", "RESET"}
+                and isinstance(command.get("targetGeneration"), int)
+                and not isinstance(command.get("targetGeneration"), bool)
+                and command.get("targetGeneration") >= 0)
+
+    def process_one(self):
+        with self._marker_lock:
+            return self._process_one_locked()
+
+    def _process_one_locked(self):
+        """Process at most one command; config polling remains owned by heartbeat."""
+        self.heartbeat()
+        # A crash or transient config failure may occur after logs were cleared
+        # and RESET was acknowledged. Finish that local transition even if the
+        # server has already removed the acknowledged command from its queue.
+        for command_id, prior in self.marker.setdefault("commands", {}).items():
+            if prior.get("status") == "reset_cleared" and isinstance(prior.get("command"), dict):
+                self._reset(prior["command"], prior)
+                return
+        for command in self.guard.commands:
+            if not self._valid_command(command, self.instance_no):
+                continue
+            if command["commandId"] in self._failed_commands:
+                return
+            if command["targetGeneration"] < self.history_generation:
+                try:
+                    self._ack(command, "failed", "Stale history generation")
+                except Exception:
+                    pass
+                return
+            command_id = command["commandId"]
+            prior = self.marker.setdefault("commands", {}).get(command_id, {})
+            if prior.get("status") == "applied":
+                if command_id in self._ack_attempted:
+                    return
+                try:
+                    self._ack(command, "applied")
+                except Exception:
+                    return
+                return
+            if prior.get("status") == "failed":
+                try:
+                    self._ack(command, "failed", prior.get("error", "Command previously failed"))
+                except Exception:
+                    return
+                return
+            if command["command"] == "STOP":
+                self._stop(command)
+            else:
+                self._reset(command, prior)
+            return
+
+    def _stop(self, command):
+        self.bot.pause_trading()  # waits on the trade gate for current execution to finish
+        self.stopped = True
+        try:
+            self.bot.tick(force=True)
+        except Exception:
+            pass
+        if getattr(self.bot, "busy", False) or self.bot.active():
+            self._save_marker()
+            return
+        self.bot.store.save()
+        try:
+            self._ack(command, "applied")
+        except Exception:
+            self._save_marker()
+            return
+        self.marker.setdefault("commands", {})[command["commandId"]] = {"status": "applied"}
+        self._save_marker()
+
+    def _reset(self, command, prior):
+        self.telemetry.pause_for_reset()
+        if not self.stopped:
+            self._fail_reset(command, "Instance must be stopped before reset")
+            return
+        if getattr(self.bot, "busy", False) or self.bot.active():
+            try:
+                self.bot.tick(force=True)
+            except Exception:
+                pass
+            if getattr(self.bot, "busy", False) or self.bot.active():
+                return
+        if not self.telemetry.wait_idle(0):
+            return
+        command_id = command["commandId"]
+        if prior.get("status") != "reset_cleared":
+            try:
+                if self.prepare_reset:
+                    self.prepare_reset()
+                remove_instance_logs(self.bot_root, self.instance_no)
+                self.bot = self.reset_runtime()
+            except Exception as exc:
+                self._fail_reset(command, self._safe_error(exc))
+                return
+            self.marker.setdefault("commands", {})[command_id] = {
+                "status": "reset_cleared", "command": dict(command)}
+            self._logs_identity = self._directory_identity()
+            self._save_marker()
+        try:
+            result = self._ack(command, "applied")
+            generation = result.get("historyGeneration") if isinstance(result, dict) else None
+            if generation is None:
+                remote = self.guard.refresh_instance_config()
+                generation = remote.get("historyGeneration", self.history_generation)
+                self._set_generation(generation)
+            if self.reload_settings:
+                self.reload_settings()
+        except Exception:
+            return
+        self.marker.setdefault("commands", {})[command_id] = {"status": "applied"}
+        self.stopped = False
+        self.bot.resume_trading()
+        if self.after_resume:
+            self.after_resume()
+        self.telemetry.resume_after_reset(self.history_generation)
+        self._logs_identity = self._directory_identity()
+        self._save_marker()
+
+    @staticmethod
+    def _safe_error(exc):
+        kind = type(exc).__name__
+        safe = {"ControlError": str(exc), "PermissionError": "Permission denied while clearing logs",
+                "FileNotFoundError": "Instance log directory was not found",
+                "OSError": "Could not safely clear instance logs"}
+        return " ".join(safe.get(kind, "Could not safely reset instance logs").split())[:160]
+
+    def _fail_reset(self, command, error):
+        try:
+            self._ack(command, "failed", error)
+        except Exception:
+            return
+        self._failed_commands.add(command["commandId"])
+        self.telemetry.reset_pending = False

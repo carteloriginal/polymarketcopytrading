@@ -318,9 +318,9 @@ class ActivityWatch:
             gate.activity_proofs=lambda:bot.store.state.get('activity_proofs',{})
             gate.deferred_events=lambda:bot.store.state.get('deferred_cash_entries',{})
 
-    def close(self):
-        self.pool.shutdown(wait=False,cancel_futures=True)
-        if self.display_pool:self.display_pool.shutdown(wait=False,cancel_futures=True)
+    def close(self, wait=False):
+        self.pool.shutdown(wait=wait,cancel_futures=True)
+        if self.display_pool:self.display_pool.shutdown(wait=wait,cancel_futures=True)
 
     def update_last_market(self,now):
         assigned=self.bot.c.get('assigned_trader',{})

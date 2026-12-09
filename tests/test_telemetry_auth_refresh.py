@@ -25,6 +25,7 @@ class TelemetryAuthRefreshTests(unittest.TestCase):
         publisher=TelemetryPublisher.__new__(TelemetryPublisher)
         publisher.guard=Guard();publisher.lock=threading.Lock();publisher.ack_pending=[]
         publisher.store=type("Store",(),{})()
+        publisher.snapshot=lambda _state: {}
         body={"instanceNo":10,"events":[]}
         responses=[Response(401),Response(200)]
         headers=[]
@@ -32,7 +33,7 @@ class TelemetryAuthRefreshTests(unittest.TestCase):
             headers.append(kwargs["headers"]["Authorization"])
             return responses.pop(0)
         with patch("cartel.telemetry.requests.post",side_effect=post):
-            publisher._send(body,"expired-token",{},"account snapshot not requested")
+            publisher._send(body,"expired-token",{},None)
         self.assertEqual(headers,["Bearer expired-token","Bearer fresh-token"])
         self.assertEqual(publisher.guard.refreshes,1)
         self.assertEqual(publisher.guard.status,[""])

@@ -1026,8 +1026,12 @@ class Store:
 
 @contextmanager
 def instance_lock(root):
-    Path(root).mkdir(parents=True, exist_ok=True)
-    with (Path(root)/'.lock').open('a') as f:
+    root=Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    # Keep the process lock outside logs so a server RESET can safely replace
+    # that directory without unlinking a lock held by this live process.
+    lock_path=root.parent/f'.{root.name}.lock'
+    with lock_path.open('a') as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
