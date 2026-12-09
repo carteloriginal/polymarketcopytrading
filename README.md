@@ -151,9 +151,13 @@ Detach with `Ctrl-b`, then `d`. Reattach with `tmux attach -t '=cartel'`.
 
 Standalone mode uses one configured source trader and does not require a Crypto Cartel license. Copy `instance-standalone.example.yaml` to `instance.yaml`, then set `trader_wallet`, `trader_name`, and `ratio`. The Polymarket wallet key is still required for live orders.
 
-## 6. Update from GitHub
+## 6. Automatic updates
 
-The bot does not contain a self-updater. To install a new version, stop the running process, fetch the repository code, update dependencies, check the configuration, and restart:
+At every start, the bot checks the public GitHub `main` branch before importing its trading code. If a fast-forward update is available, it installs the updated source and refreshes Python dependencies before starting. If GitHub is temporarily unavailable, it starts the installed version and shows a `NETWORK` notice. If the local checkout has tracked edits or cannot be fast-forwarded, it leaves those files untouched and starts the installed version.
+
+Automatic updates preserve `.env`, `instance.yaml`, logs, and trading state. These files are excluded from Git. If a source update changes dependencies and pip cannot install them, startup stops so the bot does not run with an incomplete environment.
+
+To update manually or resolve a fast-forward warning, stop the running process and run:
 
 ```bash
 cd /home/cartel/bot1
@@ -163,6 +167,6 @@ git pull --ff-only origin main
 .venv/bin/python -u run.py
 ```
 
-Run these commands as `cartel`. Git updates tracked source files but leaves ignored `.env`, `instance.yaml`, logs, and runtime state in place. For a tmux process, attach to its session and press `Ctrl-C` before updating; then start the command again in that session.
+Run these commands as `cartel`. After resolving the checkout, start the bot normally; the startup check will run again.
 
 For bot2, use `/home/cartel/bot2` in place of `/home/cartel/bot1` and update it from its own directory. Repeat separately for each bot installation.
