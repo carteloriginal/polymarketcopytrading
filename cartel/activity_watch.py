@@ -172,7 +172,16 @@ def combo_market_filter_reason(combo,config,wallet):
 
 
 def audit_entry(wallet,event,started,max_age=120):
-    """Build an entry basket from confirmed source trades, without waiting for positions indexing."""
+    """Build a first-entry basket from confirmed activity, without positions polling."""
+    return _audit_event_activity(wallet,event,started,require_fresh_buy=True)
+
+
+def audit_event_snapshot(wallet,event,started,max_age=120):
+    """Replay confirmed event trades into current source quantities, including full exits."""
+    return _audit_event_activity(wallet,event,started,require_fresh_buy=False)
+
+
+def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
     api=PublicAPI();at=time.time()
     try:
         from .market_event import event_markets,split_basket_key
@@ -194,18 +203,24 @@ def audit_entry(wallet,event,started,max_age=120):
         # The confirmed activity fills are the entry source of truth. The
         # positions endpoint can lag the trade by minutes, so it must not gate
         # ordinary market entries or determine their copied size.
-        fresh_buys=[r for r in history if r['type']=='TRADE' and r.get('side')=='BUY'
-                    and started<=float(r['timestamp'])<=at]
-        if not fresh_buys:return at,None,[]
+        fresh_trades=[r for r in history if r['type']=='TRADE' and r.get('side') in ('BUY','SELL')
+                      and started<=float(r['timestamp'])<=at]
+        fresh_buys=[r for r in fresh_trades if r.get('side')=='BUY']
+        if not fresh_trades or (require_fresh_buy and not fresh_buys):return at,None,[]
         # Keep the entry proof aligned with the latest source BUY. Using the
         # first-ever BUY made later fresh purchases look stale and left a
         # timed-out cash entry permanently blocked.
-        first=max(float(r['timestamp']) for r in fresh_buys)
+        proof_at=(max(float(r['timestamp']) for r in fresh_buys) if fresh_buys
+                  else max(float(r['timestamp']) for r in fresh_trades))
         by_condition={str(m.get('conditionId')):m for m in markets}
         inventory={}
         for trade in sorted(history,key=lambda r:float(r['timestamp'])):
             if trade.get('type') not in ('TRADE','MERGE'):continue
-            if float(trade['timestamp'])<started:continue
+            # First-entry sizing is limited to the current process epoch so
+            # recovered old exposure cannot create a new copy. For an already
+            # tracked event, replay the full market history to recover the
+            # exact live source remainder after partial SELLs.
+            if require_fresh_buy and float(trade['timestamp'])<started:continue
             condition=str(trade.get('condition_id') or trade.get('conditionId') or '')
             if condition not in ids:continue
             try:quantity=float(trade.get('size'))
@@ -260,13 +275,15 @@ def audit_entry(wallet,event,started,max_age=120):
         for row in positions:row['_event_legs']=basket_legs
         # Return the feed's latest timestamp even when a rapid source exit
         # leaves no net new quantity, so the signal is not retried forever.
-        return time.time(),first,positions
+        return time.time(),proof_at,positions
     finally:api.session.close()
 
 
 class ActivityWatch:
-    def __init__(self,bot,fetch=fetch_changes,snapshot=fetch_snapshot,audit=audit_entry,executor=None):
+    def __init__(self,bot,fetch=fetch_changes,snapshot=fetch_snapshot,audit=audit_entry,
+                 executor=None,audit_event=audit_event_snapshot):
         self.bot=bot;self.fetch=fetch;self.snapshot=snapshot;self.audit=audit
+        self.audit_event=audit_event
         self.pool=executor or ThreadPoolExecutor(max_workers=10,thread_name_prefix='copy-activity')
         self.jobs={};self.due={};self.busy=False
         self.combo_executor=ComboRFQExecutor()
@@ -780,6 +797,40 @@ class ActivityWatch:
                                     f'ACTIVITY direct entry failed {wallet} | {fresh_event} | '
                                     f'{type(exc).__name__}: {str(exc)[:180]}')
                     if kind=='recovery':self.recovered_wallets.add(wallet)
+                elif kind=='event_snapshot':
+                    phase='apply confirmed event activity'
+                    at,proof_at,rows=result
+                    notice=bot.store.state['activity_cursors'][wallet].get('pending',{}).get(event,{})
+                    # Activity history can index a confirmed fill a few seconds
+                    # after the poll feed. Retry only that event replay; never
+                    # wait on the trader's wallet-wide positions endpoint.
+                    if proof_at is None or float(proof_at)<float(notice.get('at') or 0)-1.0:
+                        retry_audit=True
+                        self.due[(kind,wallet,event)]=time.time()+3
+                        continue
+                    if bot.c.get('copy_both_outcomes'):rows=bot.api.normalize(rows)
+                    bot.trader_source_snapshots=getattr(bot,'trader_source_snapshots',{})
+                    bot.trader_source_snapshots[wallet]=(at,rows)
+                    counts=collections.Counter();errors=[]
+                    event_keys={event}
+                    owned={p['condition'] for p in bot.store.opened()
+                           if p.get('event_key')==event and
+                           names[wallet] in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))}
+                    if owned:
+                        bot._confirmed_activity_tokens={str(token) for token in notice.get('tokens',{})}
+                        try:
+                            bot._follow_sources([(names[wallet],rows)],{},counts,errors,
+                                only_conditions=owned,snapshot_at=at,event_keys=event_keys)
+                        finally:bot._confirmed_activity_tokens=set()
+                        groups,_=bot.entry_groups([(names[wallet],rows)])
+                        from .events import service_event_intents
+                        service_event_intents(bot,[(names[wallet],rows)],groups,counts,errors,
+                                              snapshot_at=at,event_keys=event_keys)
+                    elif rows and getattr(bot,'signal_watch',None):
+                        # A newly active source position after a local close is
+                        # a fresh entry, even if this event has an old scale.
+                        bot.signal_watch.consume((wallet,event),names.get(wallet),at,rows)
+                    for error in errors:getattr(bot,'error_logger',lambda _:None)(error)
                 elif kind=='snapshot':
                     phase='apply owner snapshot'
                     at,rows=result
@@ -935,7 +986,10 @@ class ActivityWatch:
                     cursors[wallet]=record
                     continue
                 held=any(p.get('event_key')==event and name in ([p['event_source']] if p.get('event_source') else p.get('sources',[])) for p in bot.store.opened())
-                kind='snapshot' if held else 'audit';jobevent=None if held else event
+                # Replay the confirmed trades for this event. A wallet-wide
+                # positions snapshot is slower and can lag the very BUY/SELL
+                # that already arrived through the activity feed.
+                kind='event_snapshot' if held else 'audit';jobevent=event
                 if not held and not notice['buy']:
                     getattr(bot,'error_logger',lambda _:None)(f'ACTIVITY entry rejected {wallet} | {event} | no BUY activity')
                     record=dict(record,pending={k:v for k,v in record.get('pending',{}).items() if k!=event})
@@ -943,11 +997,13 @@ class ActivityWatch:
                 if not held and not bot.source_entry_allowed(name):continue
                 candidates.append((self.due.get((kind,wallet,jobevent),0),kind,wallet,jobevent,notice['at']))
         for due,kind,wallet,event,at in sorted(candidates):
-            if count(kind)>={'snapshot':1,'audit':2}[kind]:continue
+            if count(kind)>={'snapshot':1,'event_snapshot':2,'audit':2}[kind]:continue
             if now<due or any(i[0]==kind and i[1]==wallet and i[2]==event for i in self.jobs.values()):continue
             record=cursors[wallet]
             kwargs={}
-            job=self.pool.submit(self.snapshot,wallet) if kind=='snapshot' else self.pool.submit(self.audit,wallet,event,record['started'],**kwargs)
+            if kind=='snapshot':job=self.pool.submit(self.snapshot,wallet)
+            elif kind=='event_snapshot':job=self.pool.submit(self.audit_event,wallet,event,record['started'],**kwargs)
+            else:job=self.pool.submit(self.audit,wallet,event,record['started'],**kwargs)
             end=max(v['at'] for v in record['pending'].values()) if kind=='snapshot' else at
             self.jobs[job]=(kind,wallet,event,end)
             self.due[(kind,wallet,event)]=now+5

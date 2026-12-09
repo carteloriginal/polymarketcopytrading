@@ -4,10 +4,12 @@ import time
 import uuid
 
 
-def source_rows(holdings,key,leader):
+def source_rows(holdings,key,leader,*,allow_empty=False):
     rows={p['conditionId']:p for name,ps in holdings if name==leader for p in ps
           if p.get('_event_key')==key and float(p['size'])>.05}
-    if not rows:raise ValueError('event scale: no source positions')
+    if not rows:
+        if allow_empty:return {}
+        raise ValueError('event scale: no source positions')
     required={(leg['condition'],str(leg['token'])) for p in rows.values() for leg in p.get('_event_legs',[])}
     if not required or not required<={(cid,str(p['asset'])) for cid,p in rows.items()}:
         raise ValueError('event scale: incomplete source basket')
@@ -51,7 +53,7 @@ def update_scales(bot,holdings,stamp,event_keys=None):
         if any(p.get('row',p).get('event_key')==key for p in bot.pending().values()):continue
         try:
             if not 0<=time.time()-stamp<=180:raise ValueError('stale source snapshot')
-            rows=source_rows(holdings,key,leader)
+            rows=source_rows(holdings,key,leader,allow_empty=event_keys is not None and key in event_keys)
             ratio=configured_multiplier(bot,leader)
             if ratio is None or not math.isfinite(float(ratio)) or float(ratio)<=0:
                 raise ValueError('server copy coefficient is unavailable')

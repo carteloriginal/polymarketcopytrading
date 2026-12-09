@@ -91,7 +91,7 @@ def restore_fixed_event_scale(bot,key,scale):
     return bot.store.state.get('event_scales',{}).get(key,restored)
 
 
-def refresh_event_intents(bot,holdings):
+def refresh_event_intents(bot,holdings,event_keys=None):
     from .copy import material_rebalance,addition_needed
     from .market_event import event_is_stopped
     names={n for n,_ in holdings}
@@ -104,11 +104,13 @@ def refresh_event_intents(bot,holdings):
     from .budget import source_rows
     verified=set()
     for key,scale in bot.store.state.get('event_scales',{}).items():
+        if event_keys is not None and key not in event_keys:continue
         scale=restore_fixed_event_scale(bot,key,scale)
         if scale is None:continue
         if scale['source'] not in names:continue
         try:
-            snapshot=source_rows(holdings,key,scale['source'])
+            snapshot=source_rows(holdings,key,scale['source'],
+                                 allow_empty=event_keys is not None and key in event_keys)
         except (ValueError,KeyError,TypeError):
             continue # A failed/incomplete read must not erase known missing legs.
         sizes={cid:float(p['size']) for cid,p in snapshot.items()}
@@ -120,10 +122,12 @@ def refresh_event_intents(bot,holdings):
         from .basket_guard import coverage_model
         models[key]=coverage_model(list(snapshot.values())) or {}
     intents={cid:p for cid,p in bot.store.state.get('event_intents',{}).items()
-             if p['event_key'] not in verified and (p['event_key'] in managed or p['source'] not in names)}
+             if (event_keys is not None and p['event_key'] not in event_keys) or
+                (p['event_key'] not in verified and (p['event_key'] in managed or p['source'] not in names))}
     for name,rows in holdings:
         for p in rows:
             key=p.get('_event_key');scale=bot.store.state.get('event_scales',{}).get(key)
+            if event_keys is not None and key not in event_keys:continue
             if key not in verified:continue
             if event_is_stopped(key,bot.store.state.get('manual_event_exits',{})):continue
             if not scale or scale['source']!=name:continue
@@ -142,18 +146,19 @@ def refresh_event_intents(bot,holdings):
                     reason=bot.store.state.get('event_intents',{}).get(cid,{}).get('reason','source_not_ready'))
     bot.store.commit('EVENT_INTENTS',dict(intents=intents,event_source_targets=compositions,event_coverage_models=models))
 
-def service_event_intents(bot,holdings,groups,counts,errors,*,snapshot_at=None):
+def service_event_intents(bot,holdings,groups,counts,errors,*,snapshot_at=None,event_keys=None):
     from .copy import candidate
     from .api import StaleBook,MarketUnavailable
     # A newer owner snapshot must advance the scale before testing compatibility.
     # Otherwise a legitimate source trade is treated as a permanently stale plan.
     if snapshot_at is not None:
         from .budget import update_scales
-        update_scales(bot,holdings,snapshot_at)
+        update_scales(bot,holdings,snapshot_at,event_keys=event_keys)
     # Execution may have observed this event after the background scan began.
     # Reuse that exact accepted snapshot, including sibling legs and source data.
     replacements={}
     for key,(owner,stamp,rows) in getattr(bot,'_event_source_snapshots',{}).items():
+        if event_keys is not None and key not in event_keys:continue
         scale=bot.store.state.get('event_scales',{}).get(key,{})
         if (0<=time.time()-stamp<=60 and stamp==scale.get('budget_snapshot_at')
                 and owner==scale.get('source') and (snapshot_at is None or stamp>snapshot_at)
@@ -169,11 +174,12 @@ def service_event_intents(bot,holdings,groups,counts,errors,*,snapshot_at=None):
         groups={cid:[p for p in ps if (p.get('source'),p.get('_event_key')) not in replacements]
                 for cid,ps in groups.items()}
         for cid,ps in replacement_groups.items():groups.setdefault(cid,[]).extend(ps)
-    refresh_event_intents(bot,holdings)
+    refresh_event_intents(bot,holdings,event_keys=event_keys)
     owners={name for name,_ in holdings}
     from .budget import source_rows
     compatible=set();details={}
     for key,scale in bot.store.state.get('event_scales',{}).items():
+        if event_keys is not None and key not in event_keys:continue
         scale=restore_fixed_event_scale(bot,key,scale)
         if scale is None:
             details[key]='legacy copy coefficient could not be safely restored';continue
@@ -193,8 +199,10 @@ def service_event_intents(bot,holdings,groups,counts,errors,*,snapshot_at=None):
     versions={cid:(i.get('target_quantity'),i.get('token'))
               for cid,i in bot.store.state.get('event_intents',{}).items()}
     candidates=[];reasons={cid:intent.get('reason','source_not_ready')
-        for cid,intent in bot.store.state.get('event_intents',{}).items() if intent['source'] not in owners}
+        for cid,intent in bot.store.state.get('event_intents',{}).items()
+        if (event_keys is None or intent['event_key'] in event_keys) and intent['source'] not in owners}
     for cid,intent in list(bot.store.state.get('event_intents',{}).items()):
+        if event_keys is not None and intent['event_key'] not in event_keys:continue
         if intent['source'] not in owners:continue
         expire_cash=getattr(bot,'expire_deferred_cash_entry',None)
         if callable(expire_cash) and expire_cash(intent['event_key']):

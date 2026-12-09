@@ -1726,7 +1726,7 @@ class Copier:
             except (requests.RequestException,TimeoutError,ValueError,KeyError,TypeError) as exc:
                 errors.append(f'source event add {key}: {exc}')
 
-    def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None):
+    def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None,event_keys=None):
         """Follow complete source snapshots; never infer an exit from a failed scan."""
         from .reconcile import sell_quantity
         if not self.c.get('follow_source_changes'):
@@ -1738,7 +1738,7 @@ class Copier:
                 if exc.condition:record_inventory_wait(self.store,None,exc.condition,exc)
             except Exception as exc:errors.append('merge: '+str(exc)[:240])
         from .budget import update_scales
-        update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at)
+        update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at,event_keys=event_keys)
         by_name=dict(holdings)
         observations=self.store.state.setdefault('source_exit_observations',{})
         wait_logs=getattr(self,'_source_exit_wait_logs',{})
@@ -1753,6 +1753,7 @@ class Copier:
                 +(f' | {payload}' if payload else ''))
         for pos in list(self.store.opened()):
             cid=pos['condition']; sources=pos.get('sources',[])
+            if event_keys is not None and pos.get('event_key') not in event_keys:continue
             scale=self.store.state.get('event_scales',{}).get(pos.get('event_key'))
             if scale:sources=[scale['source']]
             if scale and snapshot_at is not None and snapshot_at<scale.get('budget_snapshot_at',0):continue
