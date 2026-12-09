@@ -2305,7 +2305,6 @@ class LiveCopier(Copier):
             price,qty=quote(target,asks[0][0],price,tick,rate=pos['rate'],exponent=pos['exponent'],asks=asks,min_quantity=target)
             if qty+1e-8<target:raise ValueError('Exchange rounding reduced the configured copy target')
             source_target=data.get('source_target_quantity',pos['quantity']+float(data.get('target_quantity') or target))
-            from .copy import accepted_buy_excess
             prior_excess=accepted_buy_excess(self.store.state,pos)
             total_excess=max(0.,pos['quantity']+qty-source_target)
             excess=max(0.,total_excess-prior_excess)
