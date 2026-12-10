@@ -83,7 +83,7 @@ class InstanceControl:
         remote_config = getattr(guard, "config", {})
         server_stopped = isinstance(remote_config, dict) and remote_config.get("isStopped") is True
         marker_stopped = self.marker.get("stopped")
-        self.stopped = bool(marker_stopped if isinstance(marker_stopped, bool) else server_stopped)
+        self.stopped = bool(server_stopped or marker_stopped is True)
         # Older builds only persisted `stopped` plus an applied command ID.
         # A completed STOP or RESET can authorize a later explicit START.
         self.confirmed_stop = bool(self.marker.get("confirmedStop", False) or
