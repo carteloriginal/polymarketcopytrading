@@ -3158,6 +3158,10 @@ def run_live(c,once=False,check=False):
                 bot.store=store
                 bot.last=dict(counts={},scanned_at=0)
                 bot.busy=False;bot.last_tick=0;bot.account_ok=False
+                # RESET replaces the cached account snapshot along with the
+                # trading journal. Force the next account pass to recompute
+                # portfolio value instead of inheriting the old 60s poll gate.
+                bot.portfolio_check_attempt=0
                 bot.execution_errors=bot.new_errors()
                 bot.groups={};bot.groups_at=0;bot.fast_source_groups={}
                 bot.trader_source_snapshots={}
