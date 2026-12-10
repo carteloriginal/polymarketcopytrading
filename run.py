@@ -6,6 +6,7 @@ import sys
 
 
 REPOSITORY = "carteloriginal/polymarketcopytrading"
+UPDATE_URL = "https://github.com/carteloriginal/polymarketcopytrading.git"
 
 
 def update_checkout():
@@ -36,7 +37,9 @@ def update_checkout():
             print("UPDATE: cannot read installed revision; starting installed version", flush=True)
             return True
         print("UPDATE: checking GitHub...", flush=True)
-        pulled = command("pull", "--ff-only", "origin", "main", timeout=45)
+        # The repository is public. Fetch over HTTPS explicitly so end users
+        # never need the maintainer's SSH key or a GitHub personal token.
+        pulled = command("pull", "--ff-only", UPDATE_URL, "main", timeout=45)
         if pulled.returncode:
             details = (pulled.stderr + pulled.stdout).lower()
             if any(word in details for word in ("divergent", "fast-forward", "local changes")):

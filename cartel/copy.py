@@ -2590,7 +2590,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     runtime_status=str(status.get('instance_status') or 'LIVE').upper()
     if runtime_status not in {'LIVE','IDLE','STARTING','STOPPING','RESETTING'}:
         runtime_status='LIVE'
-    header=[(' CRYPTO CARTEL ',CYAN),(' '+runtime_status+' ',YELLOW),('ИНСТАНС ',GREY),
+    header=[('CRYPTO CARTEL ',CYAN),(runtime_status,YELLOW),(' ИНСТАНС ',GREY),
                 (str(c.get('instance_no') or '—'),GREEN),('  '+header_label('ПОРТФЕЛЬ')+': ',GREY),(balance_text,BLUE),
                 ("  "+header_label('НАЛИЧНЫЕ')+": ",GREY),(f"{s['cash']:.2f}",GREEN),
                 ('  rpnl: ',GREY),(signed_header_value(s['realized']),BLUE if round(float(s['realized']),2)==0 else GREEN if s['realized']>0 else RED),

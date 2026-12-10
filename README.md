@@ -155,6 +155,8 @@ Standalone mode uses one configured source trader and does not require a Crypto 
 
 At every start, the bot checks the public GitHub `main` branch before importing its trading code. If a fast-forward update is available, it installs the updated source and refreshes Python dependencies before starting. If GitHub is temporarily unavailable, it starts the installed version and shows a `NETWORK` notice. If the local checkout has tracked edits or cannot be fast-forwarded, it leaves those files untouched and starts the installed version.
 
+Updates are fetched from the public GitHub HTTPS URL. Users do not need a GitHub account, SSH key, or personal access token to update the bot.
+
 Automatic updates preserve `.env`, `instance.yaml`, logs, and trading state. These files are excluded from Git. If a source update changes dependencies and pip cannot install them, startup stops so the bot does not run with an incomplete environment.
 
 To update manually or resolve a fast-forward warning, stop the running process and run:
