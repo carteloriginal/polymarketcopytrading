@@ -3181,9 +3181,11 @@ def run_live(c,once=False,check=False):
                 return bot
             def reload_settings():
                 from .license import apply_instance_config
-                remote=c['_license_guard'].refresh_instance_config()
+                remote=c['_license_guard'].refresh_instance_config(
+                    preserve_history_generation=True)
                 apply_instance_config(c,remote)
                 bot.refresh_assigned_traders()
+                return remote
             def after_resume():
                 bot.activity_watch.service()
                 bot.source_watch.service()

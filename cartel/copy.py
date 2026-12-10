@@ -1197,7 +1197,10 @@ class Copier:
 
     @staticmethod
     def _source_signature(items):
-        return tuple((str(item.get('wallet','')).lower(),str(item.get('name','')))
+        return tuple((str(item.get('wallet','')).lower(),str(item.get('name','')),
+                      float(item.get('multiplier',1) or 1),
+                      tuple(sorted((str(key),bool(value)) for key,value in
+                                   (item.get('marketFilters') or {}).items())))
                      for item in items)
 
     def refresh_assigned_traders(self):

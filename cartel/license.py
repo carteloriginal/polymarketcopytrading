@@ -326,18 +326,25 @@ class LicenseSession:
         with self._lock:
             return list((self._server_config or {}).get("commands", []))
 
-    def refresh_instance_config(self):
+    def refresh_instance_config(self, *, preserve_history_generation=False):
         """Fetch current settings without renewing or logging the license key."""
         remote = self._request_instance_config()
         validated = apply_instance_config({}, remote)
         with self._lock:
             current = self._server_config or {}
             updated = dict(remote)
-            updated["historyGeneration"] = validated["history_generation"]
+            local_generation = int(current.get("historyGeneration", 0))
+            updated["historyGeneration"] = (local_generation if preserve_history_generation
+                                             else validated["history_generation"])
             updated["commands"] = validated["commands"]
             self._server_config = updated
             self._config_until = time.time() + OFFLINE_GRACE_SECONDS
-        return dict(updated)
+        result = dict(updated)
+        if preserve_history_generation:
+            # Return the server's observed generation for a safe comparison,
+            # while leaving the bot's active history generation untouched.
+            result["serverHistoryGeneration"] = validated["history_generation"]
+        return result
 
     def acknowledge_command(self, command_id, status, error=None):
         """Acknowledge one validated instance command using the config API key."""
@@ -606,8 +613,13 @@ class LicenseSession:
             if not initial and self._server_config is not None:
                 changed = {key for key in set(remote) | set(self._server_config)
                            if key != "updatedAt" and remote.get(key) != self._server_config.get(key)}
+                # These are server-owned runtime settings. A STOP/START pair
+                # applies them through the normal config loader; they must not
+                # revoke a valid license lease merely because the operator
+                # edited an assignment or its copy policy in the web panel.
                 source_assignment_fields={"trader","traders","assignedTraders",
-                                          "commands","historyGeneration"}
+                                          "ratio","marketCategories","marketFilters",
+                                          "copyCombos","commands","historyGeneration"}
                 if changed and not changed <= source_assignment_fields:
                     self._fatal = "Server instance configuration changed; restart this robot to apply it"
                     self._active = False

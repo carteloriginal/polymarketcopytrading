@@ -126,6 +126,7 @@ class InstanceControlTests(unittest.TestCase):
         self.telemetry = FakeTelemetry()
         self.telemetry.store = self.store
         self.reset_count = 0
+        self.config_refresh_count = 0
 
         def reset_runtime():
             self.reset_count += 1
@@ -134,9 +135,13 @@ class InstanceControlTests(unittest.TestCase):
             self.telemetry.store = fresh
             return self.bot
 
+        def reload_settings():
+            self.config_refresh_count += 1
+            return {"historyGeneration": self.guard.history_generation}
+
         self.control = InstanceControl(
             self.bot, self.guard, self.telemetry, self.logs,
-            reset_runtime=reset_runtime,
+            reset_runtime=reset_runtime, reload_settings=reload_settings,
         )
 
     def tearDown(self):
@@ -235,11 +240,28 @@ class InstanceControlTests(unittest.TestCase):
         self.assertEqual(self.guard.history_generation, 1)
         self.assertEqual(self.guard.acks[-1][0:2], (start["commandId"], "applied"))
         self.assertEqual(self.telemetry.publish_calls, 1)
+        self.assertEqual(self.config_refresh_count, 1)
         self.assertEqual(self.bot.instance_status, "LIVE")
         # The server may return the same command in another config response.
         self.control.process_one()
         self.assertEqual(self.bot.resume_calls, 1)
         self.assertEqual(self.telemetry.publish_calls, 1)
+        self.assertEqual(self.config_refresh_count, 1)
+
+    def test_start_refuses_to_cross_history_generation_and_keeps_idle(self):
+        self.control.stopped = True
+        self.control.confirmed_stop = True
+        self.bot.pause_trading()
+        start = command("START")
+        self.guard.commands = [start]
+        self.control.reload_settings = lambda: {"historyGeneration": 2}
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertEqual(self.bot.instance_status, "IDLE")
+        self.assertTrue(self.telemetry.reset_pending)
+        self.assertEqual(self.guard.acks[-1][1], "failed")
+        self.assertIn("RESET is required", self.guard.acks[-1][2])
+        self.assertEqual(self.telemetry.publish_calls, 0)
 
     def test_start_waits_for_inflight_work_then_resumes_same_cycle(self):
         self.control.stopped = True

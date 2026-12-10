@@ -410,6 +410,23 @@ class InstanceControl:
                     self.bot.tick(force=True)
                     if getattr(self.bot, "busy", False) or self.bot.active():
                         return
+                if self.reload_settings:
+                    self._log("CONTROL start_config_refresh | stage=config_refresh | httpStatus=requested | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                              self.instance_no, command_id,
+                              command.get("targetGeneration", command.get("target_generation")),
+                              self.history_generation)
+                    refreshed = self.reload_settings()
+                    refreshed_generation = (refreshed.get("serverHistoryGeneration",
+                                                           refreshed.get("historyGeneration"))
+                        if isinstance(refreshed, dict) else
+                        getattr(self.guard, "history_generation", self.history_generation))
+                    if refreshed_generation != self.history_generation:
+                        self.telemetry.pause_for_reset()
+                        raise ControlError("History generation changed; RESET is required")
+                    self._log("CONTROL start_config_refreshed | stage=config_refresh | httpStatus=accepted | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                              self.instance_no, command_id,
+                              command.get("targetGeneration", command.get("target_generation")),
+                              self.history_generation)
                 self.bot.store.save()
                 # Persist a retryable transition before changing the live gate.
                 self.marker.setdefault("commands", {})[command_id] = {
@@ -469,7 +486,8 @@ class InstanceControl:
     @staticmethod
     def _safe_start_error(exc):
         kind = type(exc).__name__
-        safe = {"PermissionError": "Permission denied while resuming instance",
+        safe = {"ControlError": str(exc),
+                "PermissionError": "Permission denied while resuming instance",
                 "OSError": "Could not save instance state before resuming",
                 "RuntimeError": "Trading cycle could not be resumed"}
         return safe.get(kind, "Trading cycle could not be resumed")
@@ -534,6 +552,7 @@ class InstanceControl:
         return " ".join(safe.get(kind, "Could not safely reset instance logs").split())[:160]
 
     def _fail_reset(self, command, error):
+        self._set_runtime_status("IDLE")
         try:
             self._ack(command, "failed", error)
         except Exception:

@@ -1,5 +1,6 @@
 import unittest
 import uuid
+from unittest.mock import patch
 
 from cartel.license import LicenseSession, apply_instance_config
 from test_license_lease import valid_config
@@ -58,6 +59,26 @@ class LicenseControlTests(unittest.TestCase):
             # The caller decides whether the ACK is allowed to advance local
             # history. START must preserve it; RESET applies it explicitly.
             self.assertEqual(session.history_generation, 0)
+        finally:
+            session._stop.set()
+
+    def test_config_refresh_can_compare_server_generation_without_advancing_local(self):
+        session = LicenseSession(
+            1, key="a" * 64,
+            config_url="https://cryptocartel.trade/api/robot/config",
+            post=lambda *args, **kwargs: None,
+            get=lambda *args, **kwargs: None,
+        )
+        remote = valid_config()
+        remote.update(historyGeneration=9, commands=[])
+        session._server_config = dict(remote, historyGeneration=1)
+        try:
+            with patch.object(session, "_request_instance_config", return_value=remote):
+                refreshed = session.refresh_instance_config(
+                    preserve_history_generation=True)
+            self.assertEqual(refreshed["serverHistoryGeneration"], 9)
+            self.assertEqual(refreshed["historyGeneration"], 1)
+            self.assertEqual(session.history_generation, 1)
         finally:
             session._stop.set()
 
