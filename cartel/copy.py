@@ -1658,8 +1658,6 @@ class Copier:
                 observations.pop(cid,None);continue
             sizes={n:sum(number(x.get('size',0)) for x in by_name[n] if x.get('conditionId')==cid and str(x.get('asset'))==pos['token']) for n in names}
             base=pos.get('source_add_sizes',pos.get('source_sizes',{}))
-            if not all(base.get(n,0)>0 for n in names):
-                observations.pop(cid,None);continue
             signature=tuple((n,round(sizes[n],6)) for n in names)
             old_signature=tuple(tuple(x) for x in previous.get('signature',[]))
             count=previous.get('count',0)+1 if old_signature==signature and stamp-previous.get('at',0)<=600 else 1
@@ -1854,50 +1852,36 @@ class Copier:
                         remaining[scale['source']]==scale['budget_source_sizes'].get(cid)):
                     observations.pop(cid,None)
                     continue # An unchanged legacy leg must not be sold by migration.
-                baseline=pos.get('source_sizes')
-                if not direct and (not baseline or any(baseline.get(name,0)<=0 for name in sources)):
-                    # Old positions have no reliable historical quantities: start observing now.
-                    if all(remaining.values()):
-                        self.store.commit('SOURCE_BASELINE',dict(condition=cid,sizes=remaining))
-                    observations.pop(cid,None);continue
+                baseline=(scale.get('budget_source_sizes') if scale else None) or pos.get('source_sizes',{})
                 if direct:
-                    steps=0
                     qty=0.
-                else:
-                    baseline_total=sum(baseline[n] for n in sources)
-                    held=(sum(min(1.,remaining[n]/baseline[n])*baseline[n] for n in sources)/baseline_total
-                          if baseline_total>0 else 0.)
-                    steps=min(4,math.floor((1-held+1e-9)/.2))
-                    initial=pos.get('initial_quantity',pos['quantity'])
-                    qty=pos['quantity']-initial*(1-steps*.2)
                 if scale:
                     from .reconcile import quantity_delta
-                    qty=quantity_delta(scale['factor']*remaining[scale['source']],pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
-                if not scale and 0<qty<=5+.000001:
-                    rounding_base=pos.get('rounding_source_baseline')
-                    if rounding_base is None:
-                        self.store.commit('ROUNDING_BASELINE',dict(condition=cid,sizes=remaining))
+                    target=scale['factor']*remaining[scale['source']]
+                    qty=quantity_delta(target,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
+                else:
+                    ratio=pos.get('copy_ratio')
+                    if ratio is None and sources:
+                        from .trader_scale import configured_multiplier
+                        ratio=configured_multiplier(self,sources[0])
+                    if ratio is None or number(ratio)<=0:
+                        counts['trader_scale_waiting']+=1
                         observations.pop(cid,None);continue
-                    if remaining==rounding_base:
-                        observations.pop(cid,None);continue
-                if (scale and qty<.01-1e-8) or (not scale and (steps<=0 or qty<=.010001)):
+                    # Keep the destination at its configured fraction of the
+                    # source's current total, not in coarse 20% sale steps.
+                    target=number(ratio)*sum(remaining.values())
+                    qty=quantity_delta(target,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
+                if qty<.01-1e-8:
                     observations.pop(cid,None);continue
-                signature='scaled-reduction' if scale else f'partial:{steps}'
+                signature='source-target-reduction'
                 old=observations.get(cid,{})
                 count=old.get('count',0)+1 if old.get('signature')==signature else 1
-                wanted=scale['factor']*remaining[scale['source']] if scale else None
+                wanted=target
                 observations[cid]=dict(signature=signature,count=count,target=wanted)
                 from .reconcile import verified_snapshot
                 if (count<2 and pos['token'] not in getattr(self,'_confirmed_activity_tokens',set())
                         and not verified_snapshot(self.store.state,pos.get('event_key'),snapshot_at,time.time(),
                             max_age=180 if callable(getattr(self,'refresh_event_targets',None)) else 60)):continue
-                if scale and not direct and count>=2 and old.get('target') is not None:
-                    # Confirm the reduction common to both snapshots. Requiring
-                    # the exact same floating-point target starves sales when a
-                    # busy leader changes quantities on every poll.
-                    wanted=max(wanted,old['target'])
-                    qty=quantity_delta(wanted,pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
-                    if qty<.01-1e-8:continue
                 if rate_limit_active():
                     counts['rate_limited']+=1;counts['source_exit_waiting']+=1
                     exit_wait(pos,'temporary rate limit',requested=f'{qty:.2f}')
@@ -1949,7 +1933,7 @@ class Copier:
                         proceeds=proceeds,sale_fees=max(0.,gross-proceeds),
                         reason=('event budget rebalance' if scale and scale.get('budget_policy') and
                                 all(remaining[n]>=baseline[n] for n in sources) else 'source partial exit'),
-                        rebalance=bool(scale),source_target=wanted if scale else None,
+                        rebalance=True,source_target=wanted,
                         source_name=direct.get('source') if direct else None,
                         source_remaining=direct.get('remaining') if direct else None,
                         direct_source_sell=bool(direct)))
