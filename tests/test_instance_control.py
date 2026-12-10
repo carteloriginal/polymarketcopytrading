@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cartel.control import InstanceControl, remove_instance_logs
+from cartel.license import LicenseError
 
 
 class FakeStore:
@@ -141,7 +142,6 @@ class InstanceControlTests(unittest.TestCase):
         self.control.process_one()
         self.assertTrue(self.bot.paused)
         self.assertEqual(self.guard.acks[-1][1], "applied")
-
         reset = command("RESET")
         reset["targetGeneration"] = 2
         (self.logs / "old.log").write_text("old history")
@@ -155,10 +155,65 @@ class InstanceControlTests(unittest.TestCase):
         self.assertFalse((self.logs / "old.log").exists())
         self.assertTrue((self.root / "instance.yaml").exists())
         self.assertEqual(self.guard.acks[-1][1], "applied")
-
         self.control.process_one()  # Same command remains in a stale config response.
         self.assertEqual(self.reset_count, 1)
         self.assertEqual(self.guard.acks[-1][1], "applied")
+
+    def test_duplicate_stop_is_applied_once(self):
+        stop = command("STOP")
+        self.guard.commands = [stop]
+        self.control.process_one()
+        ack_count = len(self.guard.acks)
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertTrue(self.control.confirmed_stop)
+        self.assertEqual(len(self.guard.acks), ack_count)
+
+    def test_stop_ack_retries_after_temporary_failure(self):
+        stop = command("STOP")
+        self.guard.commands = [stop]
+        original = self.guard.acknowledge_command
+        attempts = {"count": 0}
+
+        def fail_once(command_id, status, error=None):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise OSError("temporary network failure")
+            return original(command_id, status, error)
+
+        self.guard.acknowledge_command = fail_once
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertFalse(self.control.confirmed_stop)
+        retry_key = (stop["commandId"], "applied")
+        self.control._ack_retry[retry_key] = (0.0, 1)
+        self.control.process_one()
+        self.assertTrue(self.control.confirmed_stop)
+        self.assertEqual(attempts["count"], 2)
+
+    def test_ack_authorization_refusal_keeps_bot_stopped_unconfirmed(self):
+        stop = command("STOP")
+        self.guard.commands = [stop]
+
+        def denied(*_args, **_kwargs):
+            raise LicenseError("ack rejected", stage="control_ack",
+                               http_status=401, error_code="invalid_account_key")
+
+        self.guard.acknowledge_command = denied
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertTrue(self.control.stopped)
+        self.assertFalse(self.control.confirmed_stop)
+        self.assertEqual(self.control.marker["commands"][stop["commandId"]]["status"],
+                         "stop_paused")
+
+    def test_stop_is_independent_of_telemetry_send_failure(self):
+        stop = command("STOP")
+        self.guard.commands = [stop]
+        self.telemetry.send_error = LicenseError("metrics token rejected")
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertTrue(self.control.confirmed_stop)
 
     def test_reset_failure_is_failed_and_keeps_other_files_untouched(self):
         self.control.stopped = True

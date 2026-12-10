@@ -10,6 +10,7 @@ import time
 import requests
 from .api import positions_pagewalk
 from .http import http_session
+from .license import LicenseError, _TemporaryLicenseError
 
 
 METRICS_URL = os.environ.get(
@@ -427,6 +428,14 @@ class TelemetryPublisher:
                 "TELEMETRY snapshot | snapshotAt=%s positions=%d queuedEvents=%d buildSeconds=%.2f snapshotError=%s",
                 body.get("snapshotAt"),len(positions),queued,
                 time.monotonic()-snapshot_started,bool(body.get("snapshotError")))
+            # Avoid sending a token near its 90-second expiry. The license
+            # key is used only by the refresh endpoint; metrics receives the
+            # short-lived access token, while config/ACK use the account key.
+            expires_at=getattr(self.guard,"access_token_expires_at",None)
+            if expires_at is not None and expires_at<=time.time()+15:
+                info_logger("TELEMETRY token_refresh | stage=preflight | httpStatus=not_requested | errorCode=near_expiry | instanceNo=%s | historyGeneration=%s",
+                            self.guard.instance_no,int(getattr(self.guard,"history_generation",0)))
+                token=self.guard.refresh_access_token()
             # The license heartbeat can rotate this short-lived token after
             # publish() queues the background send. Read the current token at
             # send time, then renew and retry once if that token was rejected.
@@ -436,9 +445,18 @@ class TelemetryPublisher:
             transport=getattr(self,"session",requests)
             response=transport.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
             if response.status_code==401:
+                code=self._response_error_code(response)
+                info_logger("TELEMETRY response | stage=metrics_initial | httpStatus=401 | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                            code or "unspecified",self.guard.instance_no,
+                            int(getattr(self.guard,"history_generation",0)))
+            if response.status_code==401:
                 current_token=self.guard.refresh_access_token()
                 headers["Authorization"]="Bearer "+current_token
                 response=transport.post(METRICS_URL,json=body,headers=headers,timeout=(3,8))
+                code=self._response_error_code(response) if response.status_code!=200 else None
+                info_logger("TELEMETRY response | stage=metrics_retry | httpStatus=%s | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                            response.status_code,code or "none",self.guard.instance_no,
+                            int(getattr(self.guard,"history_generation",0)))
             if response.status_code==200:
                 if snapshot_problem:
                     kind,connection=self._connection_kind(snapshot_problem)
@@ -576,6 +594,19 @@ class TelemetryPublisher:
                 self._report_failure("request_failure",detail,
                     f"Telemetry request failed ({detail}); {queued} events queued",
                     f"Ошибка запроса телеметрии ({detail}); в очереди {queued} событий",queued=queued)
+        except LicenseError as exc:
+            detail=(f"stage={getattr(exc,'stage',None) or 'license_validate'} "
+                    f"httpStatus={getattr(exc,'http_status',None) or 'unknown'} "
+                    f"errorCode={getattr(exc,'error_code',None) or type(exc).__name__}")
+            self._report_failure("license_refresh_rejected",detail,
+                f"Telemetry token refresh rejected ({detail}); snapshot not accepted",
+                f"Обновление токена телеметрии отклонено ({detail}); снимок не принят",
+                queued=queued)
+        except _TemporaryLicenseError as exc:
+            detail=f"license_refresh {exc.label}"
+            self._report_failure("connection",detail,
+                "NETWORK: Temporary connection error",
+                "NETWORK: временная ошибка соединения",queued=queued)
         except (ValueError,TypeError) as exc:
             detail=type(exc).__name__
             self._report_failure("invalid_response",detail,
@@ -600,6 +631,17 @@ class TelemetryPublisher:
                     if isinstance(item,dict) and isinstance(item.get("eventId"),str)})
         if ids:self.store.commit("TELEMETRY_ACK",{"eventIds":ids})
         with self.lock:self.ack_pending=[]
+
+    @staticmethod
+    def _response_error_code(response):
+        try:value=response.json()
+        except (ValueError,TypeError,requests.exceptions.JSONDecodeError):return None
+        if not isinstance(value,dict):return None
+        error=value.get("error") or value.get("code")
+        if isinstance(error,dict):error=error.get("code")
+        if isinstance(error,str) and __import__('re').fullmatch(r"[A-Za-z0-9_.-]{1,80}",error):
+            return error
+        return None
 
     def _set_runtime_status(self, message):
         try:self.guard.set_runtime_status(message,source="telemetry")

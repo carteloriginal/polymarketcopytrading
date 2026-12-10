@@ -24,6 +24,16 @@ class LicenseControlTests(unittest.TestCase):
         self.assertEqual(result["history_generation"], 8)
         self.assertEqual(result["commands"][0]["commandId"], command_id)
 
+    def test_instance_config_accepts_database_generation_spelling(self):
+        command_id = str(uuid.uuid4())
+        remote = valid_config()
+        remote.update(historyGeneration=1, commands=[{
+            "commandId": command_id, "instanceNo": 1,
+            "command": "STOP", "target_generation": 1,
+        }])
+        result = apply_instance_config({}, remote)
+        self.assertEqual(result["commands"][0]["targetGeneration"], 1)
+
     def test_ack_uses_config_endpoint_and_bearer_license_key(self):
         calls = []
 

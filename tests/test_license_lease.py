@@ -116,6 +116,15 @@ class LicenseLeaseTests(unittest.TestCase):
         self.assertEqual(self.session._lease_until, now + 660)
         self.assertTrue(self.session._active)
 
+    def test_telemetry_token_refresh_denial_fails_closed(self):
+        self.session._active=True
+        self.session._access_token="old-token-which-must-not-be-reused"
+        self.session._request=lambda _endpoint: {"valid":False,"reason":"revoked"}
+        with self.assertRaisesRegex(LicenseError,"revoked"):
+            self.session.refresh_access_token()
+        self.assertFalse(self.session._active)
+        self.assertIn("revoked",self.session._fatal)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,28 @@ def _config_session():
 class LicenseError(RuntimeError):
     """Safe-to-display license failure; never contains request data."""
 
+    def __init__(self, message, *, stage=None, http_status=None, error_code=None):
+        super().__init__(message)
+        self.stage = stage
+        self.http_status = http_status
+        self.error_code = error_code
+
+
+def _response_error_code(response):
+    """Extract a bounded machine-readable error code, never response text."""
+    try:
+        value = response.json()
+    except (ValueError, TypeError, AttributeError, requests.exceptions.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    error = value.get("error") or value.get("code")
+    if isinstance(error, dict):
+        error = error.get("code")
+    if isinstance(error, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", error):
+        return error
+    return None
+
 
 def _timestamp(value):
     if not isinstance(value, str):
@@ -218,7 +240,15 @@ def apply_instance_config(config, remote):
             raise LicenseError("License API returned an invalid command ID") from None
         command_instance = item.get("instanceNo")
         command = item.get("command")
-        target_generation = item.get("targetGeneration")
+        # Public config currently emits targetGeneration. Accept the database
+        # spelling too during a rolling server deployment.
+        camel_generation = item.get("targetGeneration")
+        snake_generation = item.get("target_generation")
+        if (camel_generation is not None and snake_generation is not None
+                and camel_generation != snake_generation):
+            raise LicenseError("License API returned conflicting command generations")
+        target_generation = (camel_generation if camel_generation is not None
+                             else snake_generation)
         if (isinstance(command_instance, bool) or not isinstance(command_instance, int)
                 or command_instance < 1 or command not in {"STOP", "RESET", "START"}
                 or isinstance(target_generation, bool) or not isinstance(target_generation, int)
@@ -263,6 +293,7 @@ class LicenseSession:
         self._fatal = None
         self._server_config = None
         self._access_token = None
+        self._access_token_expires_at = None
         self._runtime_status = ""
         self._runtime_status_until = 0.0
         self._runtime_statuses = {}
@@ -279,6 +310,11 @@ class LicenseSession:
     def access_token(self):
         with self._lock:
             return self._access_token
+
+    @property
+    def access_token_expires_at(self):
+        with self._lock:
+            return self._access_token_expires_at
 
     @property
     def history_generation(self):
@@ -324,17 +360,33 @@ class LicenseSession:
                 headers={"Accept": "application/json", "Authorization": f"Bearer {self.key}"}
             )
         except requests.RequestException as exc:
-            raise _TemporaryConfigError(type(exc).__name__) from None
+            raise _TemporaryConfigError(type(exc).__name__, stage="control_ack",
+                                        error_code=type(exc).__name__) from None
+        response_code=_response_error_code(response)
+        logging.getLogger("cartel.live").info(
+            "CONTROL ack_http_response | stage=ack | httpStatus=%s | errorCode=%s | instanceNo=%s | commandId=%s | historyGeneration=%s",
+            response.status_code,response_code or "none",self.instance_no,
+            command_id,self.history_generation)
         if response.status_code == 429 or response.status_code >= 500:
-            raise _TemporaryConfigError(f"ack HTTP {response.status_code}")
+            raise _TemporaryConfigError(f"ack HTTP {response.status_code}",
+                http_status=response.status_code,
+                error_code=response_code or f"http_{response.status_code}",
+                stage="control_ack")
         if response.status_code not in (200, 201, 204):
-            raise LicenseError(f"Robot control acknowledgement rejected (HTTP {response.status_code})")
+            code = response_code or f"http_{response.status_code}"
+            raise LicenseError(
+                f"Robot control acknowledgement rejected (HTTP {response.status_code})",
+                stage="control_ack", http_status=response.status_code, error_code=code)
         result = {}
         if response.status_code != 204:
             try:
                 result = response.json()
             except (ValueError, requests.exceptions.JSONDecodeError):
                 result = {}
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise LicenseError("Robot control acknowledgement was not applied",
+                               stage="control_ack", http_status=response.status_code,
+                               error_code=_response_error_code(response))
         generation = result.get("historyGeneration") if isinstance(result, dict) else None
         if generation is not None:
             if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
@@ -354,16 +406,36 @@ class LicenseSession:
     def refresh_access_token(self):
         """Renew the short-lived telemetry token after an authorization rejection."""
         with self._token_refresh_lock:
-            result=self._request("/v1/robot/validate")
-            remote_config=(self._request_instance_config()
-                           if result.get("valid") is True else None)
-            retry=self._accept(result,remote_config=remote_config)
+            try:
+                result=self._request("/v1/robot/validate")
+                remote_config=(self._request_instance_config()
+                               if result.get("valid") is True else None)
+                retry=self._accept(result,remote_config=remote_config)
+            except LicenseError as exc:
+                # An explicit validation/config rejection must fail closed.
+                # Temporary transport failures use _TemporaryConfigError and
+                # retain only the bounded lease grace handled by the heartbeat.
+                with self._lock:
+                    self._active=False
+                    self._fatal=str(exc)
+                logging.getLogger("cartel.live").error(
+                    "LICENSE token_refresh_rejected | stage=%s | httpStatus=%s | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                    getattr(exc,"stage",None) or "validate",
+                    getattr(exc,"http_status",None) or "unknown",
+                    getattr(exc,"error_code",None) or type(exc).__name__,
+                    self.instance_no,self.history_generation)
+                raise
             with self._lock:
                 fatal=self._fatal
                 active=self._active
                 token=self._access_token
             if retry is not None or fatal or not active or not token:
                 raise LicenseError(fatal or "License token refresh was not accepted")
+            logging.getLogger("cartel.live").info(
+                "LICENSE token_refresh | stage=validate | httpStatus=200 | instanceNo=%s | historyGeneration=%s | expiresInSeconds=%s",
+                self.instance_no, self.history_generation,
+                max(0, int(self._access_token_expires_at - time.time()))
+                if self._access_token_expires_at is not None else "unknown")
             return token
 
     def set_runtime_status(self, message, *, seconds=15, source="default"):
@@ -422,13 +494,24 @@ class LicenseSession:
                 retry_after = max(1, min(300, int(retry)))
             except (TypeError, ValueError):
                 retry_after = HEARTBEAT_SECONDS
-            raise _TemporaryLicenseError(f"HTTP {response.status_code}", retry_after)
+            code=_response_error_code(response) or f"http_{response.status_code}"
+            logging.getLogger("cartel.live").warning(
+                "LICENSE validate_temporary_failure | stage=validate | httpStatus=%s | errorCode=%s | instanceNo=%s",
+                response.status_code,code,self.instance_no)
+            raise _TemporaryLicenseError(f"HTTP {response.status_code}", retry_after,
+                stage="validate",http_status=response.status_code,error_code=code)
         if response.status_code != 200:
             # The currently deployed legacy route has returned HTTP 400
             # invalid_request for this v1.2 request. Never inspect/log its body.
+            logging.getLogger("cartel.live").warning(
+                "LICENSE validate_rejected | stage=validate | httpStatus=%s | errorCode=%s | instanceNo=%s",
+                response.status_code,_response_error_code(response) or f"http_{response.status_code}",
+                self.instance_no)
             raise LicenseError(
                 f"License API rejected the v1.2 request (HTTP {response.status_code}); "
-                "the server API/migration may need activation"
+                "the server API/migration may need activation",
+                stage="license_validate", http_status=response.status_code,
+                error_code=_response_error_code(response)
             )
         try:
             result = response.json()
@@ -453,11 +536,21 @@ class LicenseSession:
                 retry_after = max(1, min(300, int(retry)))
             except (TypeError, ValueError):
                 retry_after = HEARTBEAT_SECONDS
-            raise _TemporaryConfigError(f"config HTTP {response.status_code}", retry_after)
+            code=_response_error_code(response) or f"http_{response.status_code}"
+            logging.getLogger("cartel.live").warning(
+                "CONTROL config_temporary_failure | stage=config | httpStatus=%s | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                response.status_code,code,self.instance_no,self.history_generation)
+            raise _TemporaryConfigError(f"config HTTP {response.status_code}", retry_after,
+                stage="robot_config",http_status=response.status_code,error_code=code)
         if response.status_code != 200:
+            code=_response_error_code(response) or f"http_{response.status_code}"
+            logging.getLogger("cartel.live").warning(
+                "CONTROL config_rejected | stage=config | httpStatus=%s | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                response.status_code,code,self.instance_no,self.history_generation)
             raise LicenseError(
                 f"Robot config API rejected instance #{self.instance_no} "
-                f"(HTTP {response.status_code})"
+                f"(HTTP {response.status_code})",stage="robot_config",
+                http_status=response.status_code,error_code=code
             )
         try:
             payload = response.json()
@@ -473,6 +566,15 @@ class LicenseSession:
             remote = payload
         if not isinstance(remote, dict) or remote.get("instanceId") != self.instance_no:
             raise LicenseError(f"Robot config API has no settings for instance #{self.instance_no}")
+        commands = remote.get("commands") if isinstance(remote.get("commands"), list) else []
+        for command in commands:
+            if (isinstance(command, dict) and command.get("instanceNo") == self.instance_no
+                    and command.get("command") in {"STOP", "RESET", "START"}):
+                generation = command.get("targetGeneration", command.get("target_generation"))
+                logging.getLogger("cartel.live").info(
+                    "CONTROL config_received | stage=config | httpStatus=200 | instanceNo=%s | command=%s | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                    self.instance_no, command.get("command"), command.get("commandId"),
+                    generation, remote.get("historyGeneration", 0))
         return remote
 
     def _accept(self, result, *, initial=False, remote_config=None, config_refreshed=True):
@@ -480,11 +582,15 @@ class LicenseSession:
             reason = result.get("reason")
             if reason == "instance_in_use":
                 raise LicenseError(
-                    f"License instance #{self.instance_no} is already active in another process"
+                    f"License instance #{self.instance_no} is already active in another process",
+                    stage="validate", http_status=200, error_code="instance_in_use"
                 )
             if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_-]{1,80}", reason):
-                raise LicenseError(f"License validation denied ({reason})")
-            raise LicenseError("License validation was denied by the server")
+                raise LicenseError(f"License validation denied ({reason})",
+                                   stage="validate", http_status=200, error_code=reason)
+            raise LicenseError("License validation was denied by the server",
+                               stage="validate", http_status=200,
+                               error_code="validation_denied")
         instance = result.get("instance")
         remote = remote_config if remote_config is not None else (
             instance.get("config") if isinstance(instance, dict) else None)
@@ -513,7 +619,17 @@ class LicenseSession:
             access_token = result.get("accessToken")
             if not isinstance(access_token, str) or len(access_token) < 32:
                 raise LicenseError("License API response is missing its access token")
+            token_expiry = None
+            if result.get("accessTokenExpiresAt") is not None:
+                token_expiry = _timestamp(result.get("accessTokenExpiresAt"))
+                if token_expiry <= time.time():
+                    raise LicenseError("License API returned an expired access token",
+                                       stage="license_validate", error_code="expired_access_token")
+                if token_expiry > time.time() + 120:
+                    raise LicenseError("License API returned an invalid access token lifetime",
+                                       stage="license_validate", error_code="invalid_access_token_lifetime")
             self._access_token = access_token
+            self._access_token_expires_at = token_expiry
             self._lease_until = lease_until
             if config_refreshed:
                 self._config_until = time.time() + OFFLINE_GRACE_SECONDS
@@ -646,6 +762,12 @@ class LicenseSession:
                 # an API/config rejection), so this is no longer a network
                 # outage even though the license itself may still be denied.
                 self.set_runtime_status("",source="license_network")
+                logging.getLogger("cartel.live").error(
+                    "LICENSE heartbeat_rejected | stage=%s | httpStatus=%s | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                    getattr(exc,"stage",None) or "validate",
+                    getattr(exc,"http_status",None) or "unknown",
+                    getattr(exc,"error_code",None) or type(exc).__name__,
+                    self.instance_no,self.history_generation)
                 with self._lock:
                     self._fatal = str(exc)
                     self._active = False
@@ -698,9 +820,13 @@ class LicenseSession:
 
 
 class _TemporaryLicenseError(Exception):
-    def __init__(self, label, retry_after=HEARTBEAT_SECONDS):
+    def __init__(self, label, retry_after=HEARTBEAT_SECONDS, *, stage=None,
+                 http_status=None, error_code=None):
         self.label = label
         self.retry_after = retry_after
+        self.stage=stage
+        self.http_status=http_status
+        self.error_code=error_code
         super().__init__(label)
 
 

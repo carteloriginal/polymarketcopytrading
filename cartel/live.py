@@ -898,6 +898,7 @@ def matched_fills(order, trades):
 class LiveCopier(Copier):
     def __init__(self,c,api,store,gateway):
         self._trade_gate=threading.RLock();self._control_paused=False
+        self._control_cycle_lock=threading.RLock()
         self.gateway=gateway;self.busy=True;self.last_tick=0;self.execution_errors=self.new_errors()
         self.groups={};self.groups_at=0;self.account_ok=False;self.foreign_tokens=set();self.foreign_reserve=0.
         self.foreign_buy_order_count=0
@@ -3138,6 +3139,8 @@ def run_live(c,once=False,check=False):
         sdk_logger=logging.getLogger('py_clob_client_v2.http_helpers.helpers')
         post_only_filter=ExpectedPostOnlyFilter(log,bot);sdk_logger.addFilter(post_only_filter)
         control=None
+        control_thread=None
+        control_stop=threading.Event()
         if getattr(bot,'telemetry',None) and c.get('_license_guard'):
             from .control import InstanceControl
             def prepare_reset():
@@ -3182,28 +3185,43 @@ def run_live(c,once=False,check=False):
                 reset_runtime=reset_runtime,reload_settings=reload_settings,
                 prepare_reset=prepare_reset,after_resume=after_resume)
             bot.telemetry.on_generation=control._set_generation
+            def control_worker():
+                while not control_stop.wait(0.5):
+                    try:
+                        control.process_one()
+                    except Exception as exc:
+                        log.error("CONTROL worker_error | stage=dispatch | httpStatus=not_applicable | errorCode=%s | instanceNo=%s | historyGeneration=%s",
+                                  type(exc).__name__,c['_license_guard'].instance_no,
+                                  c['_license_guard'].history_generation)
+            control_thread=threading.Thread(target=control_worker,
+                name=f"instance-control-{c['_license_guard'].instance_no}",daemon=True)
+            control_thread.start()
         try:
             while True:
                 progress.update(start=time.monotonic(),requests=0)
                 show_progress(force=True)
-                if control:control.process_one()
-                try:bot.cycle()
+                try:
+                    with bot._control_cycle_lock:
+                        bot.cycle()
                 except Exception as exc:
                     bot.last=dict(errors=bot.new_errors(),counts={},scanned_at=time.time())
                     bot.last['errors'].append('LIVE cycle: '+str(exc))
-                if control:control.process_one()
                 size=shutil.get_terminal_size((180,44));tty=sys.stdout.isatty()
                 output=render(store,c,bot.last,0,size.lines if tty else None,size.columns,color=tty,hyperlinks=tty)
                 print(dashboard.frame(output,size.columns,size.lines) if tty else output,end='' if tty else '\n',flush=True)
                 if once:break
                 wake=time.monotonic()+c['poll_seconds']
                 while time.monotonic()<wake:
-                    bot.tick();show_progress()
-                    if control:control.process_one()
+                    with bot._control_cycle_lock:
+                        bot.tick()
+                    show_progress()
                     time.sleep(min(1,max(0,wake-time.monotonic())))
         except KeyboardInterrupt:
             print('\nStopping: cancelling this copy bot\'s outstanding orders...')
         finally:
+            control_stop.set()
+            if control_thread and control_thread.is_alive():
+                control_thread.join(timeout=2)
             funder_reporter.stop()
             print(dashboard.close(),end='',flush=True)
             close_watchers(wait=False)

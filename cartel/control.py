@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -9,10 +10,15 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 
 
 class ControlError(RuntimeError):
     """Safe control failure; messages never include request credentials."""
+
+
+class _AckRetryDeferred(Exception):
+    """Internal signal used to honor the bounded ACK retry backoff."""
 
 
 def instance_logs_path(bot_root, instance_no):
@@ -69,7 +75,10 @@ class InstanceControl:
         self._last_marker_save = 0.0
         self._ack_attempted = set()
         self._ack_results = {}
+        self._ack_retry = {}
+        self._logged_commands = set()
         self._failed_commands = set()
+        self.operation_lock = getattr(bot,"_control_cycle_lock",None)
         self.history_generation = int(getattr(guard, "history_generation", 0))
         self.stopped = bool(self.marker.get("stopped", False))
         # Older builds only persisted `stopped` plus an applied command ID.
@@ -147,13 +156,50 @@ class InstanceControl:
         cache_key=(command_id,status)
         if cache_key in self._ack_attempted:
             return self._ack_results.get(cache_key, {})
-        result = self.guard.acknowledge_command(command["commandId"], status, error)
+        next_at,attempt=self._ack_retry.get(cache_key,(0.0,0))
+        now=time.monotonic()
+        if now < next_at:
+            raise _AckRetryDeferred()
+        self._log("CONTROL ack_request | stage=ack | instanceNo=%s | command=%s | commandId=%s | status=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no,command.get("command"),command_id,status,
+                  command.get("targetGeneration",command.get("target_generation")),
+                  self.history_generation)
+        try:
+            result = self.guard.acknowledge_command(command["commandId"], status, error)
+        except Exception as exc:
+            delay=min(30,2 ** min(attempt,5))
+            self._ack_retry[cache_key]=(now+delay,attempt+1)
+            http_status=getattr(exc,"http_status",None)
+            error_code=getattr(exc,"error_code",None)
+            if http_status is None:
+                label=str(getattr(exc,"label",""))
+                match=__import__("re").search(r"HTTP (\d{3})",label)
+                http_status=int(match.group(1)) if match else None
+            self._log("CONTROL ack_failed | stage=ack | httpStatus=%s | errorCode=%s | instanceNo=%s | command=%s | commandId=%s | targetGeneration=%s | historyGeneration=%s | retryInSeconds=%s",
+                      http_status if http_status is not None else "unknown",
+                      error_code or getattr(exc,"stage",None) or type(exc).__name__,self.instance_no,
+                      command.get("command"),command_id,
+                      command.get("targetGeneration",command.get("target_generation")),
+                      self.history_generation,delay)
+            raise
+        self._ack_retry.pop(cache_key,None)
         self._ack_attempted.add(cache_key)
         self._ack_results[cache_key] = result if isinstance(result, dict) else {}
+        self._log("CONTROL ack_response | stage=ack | httpStatus=accepted | errorCode=none | instanceNo=%s | command=%s | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no,command.get("command"),command_id,
+                  command.get("targetGeneration",command.get("target_generation")),
+                  self.history_generation)
         generation = result.get("historyGeneration") if isinstance(result, dict) else None
         if generation is not None and not preserve_generation:
             self._set_generation(generation)
         return result
+
+    def _log(self, message, *args):
+        runtime=getattr(self.bot,"runtime",None)
+        if runtime:
+            runtime.info(message,*args)
+        else:
+            logging.getLogger("cartel.live").info(message,*args)
 
     def _mark_manual_reset(self):
         if self._manual_reset_seen:
@@ -209,9 +255,9 @@ class InstanceControl:
         return (command.get("instanceNo") == instance_no
                 and not isinstance(command.get("instanceNo"), bool)
                 and command.get("command") in {"STOP", "RESET", "START"}
-                and isinstance(command.get("targetGeneration"), int)
-                and not isinstance(command.get("targetGeneration"), bool)
-                and command.get("targetGeneration") >= 0)
+                and isinstance(command.get("targetGeneration",command.get("target_generation")), int)
+                and not isinstance(command.get("targetGeneration",command.get("target_generation")), bool)
+                and command.get("targetGeneration",command.get("target_generation")) >= 0)
 
     def process_one(self):
         with self._marker_lock:
@@ -238,7 +284,8 @@ class InstanceControl:
                 continue
             if command["commandId"] in self._failed_commands:
                 return
-            if command["targetGeneration"] < self.history_generation:
+            target_generation=command.get("targetGeneration",command.get("target_generation"))
+            if target_generation < self.history_generation:
                 try:
                     self._ack(command, "failed", "Stale history generation",
                               preserve_generation=command["command"] == "START")
@@ -246,6 +293,12 @@ class InstanceControl:
                     pass
                 return
             command_id = command["commandId"]
+            if command_id not in self._logged_commands:
+                self._logged_commands.add(command_id)
+                self._log("CONTROL command_received | stage=dispatch | httpStatus=configured | errorCode=none | instanceNo=%s | command=%s | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                          self.instance_no,command.get("command"),command_id,
+                          command.get("targetGeneration",command.get("target_generation")),
+                          self.history_generation)
             prior = self.marker.setdefault("commands", {}).get(command_id, {})
             if prior.get("status") == "applied":
                 if command_id in self._ack_attempted:
@@ -275,16 +328,31 @@ class InstanceControl:
             return
 
     def _stop(self, command):
-        self.bot.pause_trading()  # waits on the trade gate for current execution to finish
+        self._log("CONTROL stop_started | stage=pause | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=STOP | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no,command["commandId"],
+                  command.get("targetGeneration",command.get("target_generation")),
+                  self.history_generation)
+        self.bot.pause_trading()  # waits for an execution already holding the trade gate
         self.stopped = True
-        try:
-            self.bot.tick(force=True)
-        except Exception:
-            pass
-        if getattr(self.bot, "busy", False) or self.bot.active():
-            self._save_marker()
-            return
-        self.bot.store.save()
+        # Do not race the source scan/state journal. The main loop takes this
+        # same lock around each cycle and tick; the paused flag already blocks
+        # any new order while we wait for that safe point.
+        with self.operation_lock or nullcontext():
+            try:
+                self.bot.tick(force=True)
+            except Exception as exc:
+                self._log("CONTROL stop_reconcile_error | stage=drain | httpStatus=not_applicable | errorCode=%s | instanceNo=%s | command=STOP | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                          type(exc).__name__,self.instance_no,command["commandId"],
+                          command.get("targetGeneration",command.get("target_generation")),
+                          self.history_generation)
+            if getattr(self.bot, "busy", False) or self.bot.active():
+                self._log("CONTROL stop_waiting | stage=drain | httpStatus=not_applicable | errorCode=work_in_flight | instanceNo=%s | command=STOP | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                          self.instance_no,command["commandId"],
+                          command.get("targetGeneration",command.get("target_generation")),
+                          self.history_generation)
+                self._save_marker()
+                return
+            self.bot.store.save()
         self.marker.setdefault("commands", {})[command["commandId"]] = {
             "status": "stop_paused", "command": dict(command)}
         self._save_marker()
@@ -294,6 +362,8 @@ class InstanceControl:
         """Persist STOP confirmation only after the server accepted its ACK."""
         try:
             self._ack(command, "applied")
+        except _AckRetryDeferred:
+            return
         except Exception:
             self._save_marker()
             return
@@ -301,6 +371,10 @@ class InstanceControl:
         self.marker.setdefault("commands", {})[command["commandId"]] = {
             "status": "applied", "command": dict(command)}
         self._save_marker()
+        self._log("CONTROL stop_applied | stage=stopped | httpStatus=acknowledged | errorCode=none | instanceNo=%s | command=STOP | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no,command["commandId"],
+                  command.get("targetGeneration",command.get("target_generation")),
+                  self.history_generation)
 
     def _start(self, command):
         if not self.stopped or not self.confirmed_stop:
