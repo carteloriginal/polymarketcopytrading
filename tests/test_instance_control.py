@@ -44,11 +44,13 @@ class FakeBot:
         self.paused = False
         self.orders = []
         self.tick_calls = 0
+        self.resume_calls = 0
 
     def pause_trading(self):
         self.paused = True
 
     def resume_trading(self):
+        self.resume_calls += 1
         self.paused = False
 
     def active(self):
@@ -63,6 +65,7 @@ class FakeTelemetry:
         self.reset_pending = False
         self.history_reset_pending = False
         self.store = None
+        self.publish_calls = 0
 
     def pause_for_reset(self):
         self.reset_pending = True
@@ -80,6 +83,10 @@ class FakeTelemetry:
             self.store.commit("TELEMETRY_ACK", {"eventIds": ids})
         self.history_reset_pending = True
 
+    def publish(self, *, force=False):
+        self.publish_calls += 1
+        return force
+
 
 class FakeGuard:
     instance_no = 4
@@ -96,7 +103,6 @@ class FakeGuard:
     def acknowledge_command(self, command_id, status, error=None):
         self.acks.append((command_id, status, error))
         if status == "applied" and self.ack_generation is not None:
-            self.history_generation = self.ack_generation
             return {"historyGeneration": self.ack_generation}
         return {}
 
@@ -214,6 +220,84 @@ class InstanceControlTests(unittest.TestCase):
         self.control.process_one()
         self.assertTrue(self.bot.paused)
         self.assertTrue(self.control.confirmed_stop)
+
+    def test_start_resumes_once_acknowledges_and_publishes_fresh_snapshot(self):
+        stop = command("STOP")
+        self.guard.commands = [stop]
+        self.control.process_one()
+        start = command("START")
+        self.guard.commands = [start]
+        self.guard.ack_generation = 9
+        self.control.process_one()
+        self.assertFalse(self.bot.paused)
+        self.assertEqual(self.bot.resume_calls, 1)
+        self.assertEqual(self.control.history_generation, 1)
+        self.assertEqual(self.guard.history_generation, 1)
+        self.assertEqual(self.guard.acks[-1][0:2], (start["commandId"], "applied"))
+        self.assertEqual(self.telemetry.publish_calls, 1)
+        self.assertEqual(self.bot.instance_status, "LIVE")
+        # The server may return the same command in another config response.
+        self.control.process_one()
+        self.assertEqual(self.bot.resume_calls, 1)
+        self.assertEqual(self.telemetry.publish_calls, 1)
+
+    def test_start_waits_for_inflight_work_then_resumes_same_cycle(self):
+        self.control.stopped = True
+        self.control.confirmed_stop = True
+        self.bot.pause_trading()
+        self.bot.orders = [{"id": "active"}]
+        start = command("START")
+        self.guard.commands = [start]
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertEqual(self.bot.instance_status, "STARTING")
+        self.assertFalse(self.guard.acks)
+        self.bot.orders.clear()
+        self.control.process_one()
+        self.assertFalse(self.bot.paused)
+        self.assertEqual(self.guard.acks[-1][1], "applied")
+        self.assertEqual(self.bot.resume_calls, 1)
+
+    def test_start_ack_retries_without_starting_a_second_cycle(self):
+        self.control.stopped = True
+        self.control.confirmed_stop = True
+        self.bot.pause_trading()
+        start = command("START")
+        self.guard.commands = [start]
+        original = self.guard.acknowledge_command
+        attempts = {"count": 0}
+
+        def fail_once(command_id, status, error=None):
+            if command_id == start["commandId"] and status == "applied":
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise OSError("temporary network failure")
+            return original(command_id, status, error)
+
+        self.guard.acknowledge_command = fail_once
+        self.control.process_one()
+        self.assertFalse(self.bot.paused)
+        self.assertEqual(self.bot.resume_calls, 1)
+        self.assertEqual(self.control.marker["commands"][start["commandId"]]["status"],
+                         "start_resumed")
+        self.control._ack_retry[(start["commandId"], "applied")] = (0.0, 1)
+        self.control.process_one()
+        self.assertEqual(self.guard.acks[-1][1], "applied")
+        self.assertEqual(self.bot.resume_calls, 1)
+        self.assertEqual(self.telemetry.publish_calls, 1)
+
+    def test_start_failure_is_acknowledged_and_stays_idle(self):
+        self.control.stopped = True
+        self.control.confirmed_stop = True
+        self.bot.pause_trading()
+        self.bot.resume_trading = lambda: (_ for _ in ()).throw(RuntimeError("secret details"))
+        start = command("START")
+        self.guard.commands = [start]
+        self.control.process_one()
+        self.assertTrue(self.bot.paused)
+        self.assertEqual(self.bot.instance_status, "IDLE")
+        self.assertEqual(self.guard.acks[-1][1], "failed")
+        self.assertEqual(self.guard.acks[-1][2], "Trading cycle could not be resumed")
 
     def test_reset_failure_is_failed_and_keeps_other_files_untouched(self):
         self.control.stopped = True

@@ -391,9 +391,6 @@ class LicenseSession:
         if generation is not None:
             if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
                 raise LicenseError("Robot control acknowledgement returned an invalid generation")
-            with self._lock:
-                self._server_config = dict(self._server_config or {})
-                self._server_config["historyGeneration"] = generation
         return result if isinstance(result, dict) else {}
 
     def update_history_generation(self, generation):

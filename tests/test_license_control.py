@@ -55,7 +55,9 @@ class LicenseControlTests(unittest.TestCase):
                 "instanceNo": 1, "commandId": command_id, "status": "applied",
             })
             self.assertEqual(result["historyGeneration"], 9)
-            self.assertEqual(session.history_generation, 9)
+            # The caller decides whether the ACK is allowed to advance local
+            # history. START must preserve it; RESET applies it explicitly.
+            self.assertEqual(session.history_generation, 0)
         finally:
             session._stop.set()
 

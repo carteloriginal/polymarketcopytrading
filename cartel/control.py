@@ -87,6 +87,7 @@ class InstanceControl:
         self.confirmed_stop = bool(self.marker.get("confirmedStop", False) or
             (self.stopped and any(item.get("status") == "applied"
                                   for item in self.marker.get("commands", {}).values())))
+        self._set_runtime_status("IDLE" if self.stopped else "LIVE")
         if self.marker.get("historyResetPending"):
             self.telemetry.history_reset_pending = True
         if self.stopped:
@@ -150,6 +151,13 @@ class InstanceControl:
             self.history_generation = value
             self.guard.update_history_generation(value)
             self._write_marker()
+
+    def _set_runtime_status(self, value):
+        """Expose the per-instance lifecycle state to the terminal dashboard."""
+        self.bot.instance_status = value
+        last = getattr(self.bot, "last", None)
+        if isinstance(last, dict):
+            last["instance_status"] = value
 
     def _ack(self, command, status, error=None, *, preserve_generation=False):
         command_id = command["commandId"]
@@ -328,6 +336,7 @@ class InstanceControl:
             return
 
     def _stop(self, command):
+        self._set_runtime_status("STOPPING")
         self._log("CONTROL stop_started | stage=pause | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=STOP | commandId=%s | targetGeneration=%s | historyGeneration=%s",
                   self.instance_no,command["commandId"],
                   command.get("targetGeneration",command.get("target_generation")),
@@ -353,6 +362,7 @@ class InstanceControl:
                 self._save_marker()
                 return
             self.bot.store.save()
+        self._set_runtime_status("IDLE")
         self.marker.setdefault("commands", {})[command["commandId"]] = {
             "status": "stop_paused", "command": dict(command)}
         self._save_marker()
@@ -380,22 +390,50 @@ class InstanceControl:
         if not self.stopped or not self.confirmed_stop:
             self._fail_command(command, "START requires a previously confirmed STOP")
             return
-        # STOP should already have drained all submitted work. Reconcile once
-        # more and wait rather than resuming while an order or tick is active.
-        if getattr(self.bot, "busy", False) or self.bot.active():
+        command_id = command["commandId"]
+        self._set_runtime_status("STARTING")
+        self._log("CONTROL start_started | stage=quiesce | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no, command_id,
+                  command.get("targetGeneration", command.get("target_generation")),
+                  self.history_generation)
+        # The main loop remains the one and only trade cycle. Take its lock so
+        # START cannot race a cycle/tick that was already finishing when STOP
+        # was acknowledged. If recovery is still required, keep STARTING and
+        # let the control worker retry the same command on its next poll.
+        with self.operation_lock or nullcontext():
             try:
-                self.bot.tick(force=True)
-            except Exception:
-                pass
-            if getattr(self.bot, "busy", False) or self.bot.active():
+                if getattr(self.bot, "busy", False) or self.bot.active():
+                    self._log("CONTROL start_waiting | stage=quiesce | httpStatus=not_applicable | errorCode=work_in_flight | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                              self.instance_no, command_id,
+                              command.get("targetGeneration", command.get("target_generation")),
+                              self.history_generation)
+                    self.bot.tick(force=True)
+                    if getattr(self.bot, "busy", False) or self.bot.active():
+                        return
+                self.bot.store.save()
+                # Persist a retryable transition before changing the live gate.
+                self.marker.setdefault("commands", {})[command_id] = {
+                    "status": "start_resuming", "command": dict(command)}
+                self._save_marker()
+                self._log("CONTROL start_resuming | stage=resume | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                          self.instance_no, command_id,
+                          command.get("targetGeneration", command.get("target_generation")),
+                          self.history_generation)
+                self.bot.resume_trading()
+            except Exception as exc:
+                self._set_runtime_status("IDLE")
+                self._fail_command(command, self._safe_start_error(exc))
                 return
-        self.bot.store.save()
-        self.bot.resume_trading()
-        self.stopped = False
-        self.confirmed_stop = False
-        self.marker.setdefault("commands", {})[command["commandId"]] = {
-            "status": "start_resumed", "command": dict(command)}
-        self._save_marker()
+            self.stopped = False
+            self.confirmed_stop = False
+            self.marker.setdefault("commands", {})[command_id] = {
+                "status": "start_resumed", "command": dict(command)}
+            self._set_runtime_status("LIVE")
+            self._save_marker()
+        self._log("CONTROL start_resumed | stage=running | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no, command_id,
+                  command.get("targetGeneration", command.get("target_generation")),
+                  self.history_generation)
         self._finish_start_ack(command)
 
     def _finish_start_ack(self, command):
@@ -407,12 +445,41 @@ class InstanceControl:
         self.marker.setdefault("commands", {})[command["commandId"]] = {
             "status": "applied", "command": dict(command)}
         self._save_marker()
+        self._log("CONTROL start_applied | stage=acknowledged | httpStatus=accepted | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                  self.instance_no, command["commandId"],
+                  command.get("targetGeneration", command.get("target_generation")),
+                  self.history_generation)
+        # The ACK changes the panel state; publish a fresh account snapshot
+        # immediately afterward. A failed metrics send must not undo START.
+        try:
+            self.bot.store.telemetry_due = True
+            accepted = self.telemetry.publish(force=True)
+            self._log("CONTROL start_snapshot | stage=publish | httpStatus=%s | errorCode=%s | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                      "queued" if accepted else "not_queued",
+                      "none" if accepted else "metrics_unavailable",
+                      self.instance_no, command["commandId"],
+                      command.get("targetGeneration", command.get("target_generation")),
+                      self.history_generation)
+        except Exception as exc:
+            self._log("CONTROL start_snapshot | stage=publish | httpStatus=not_available | errorCode=%s | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
+                      type(exc).__name__, self.instance_no, command["commandId"],
+                      command.get("targetGeneration", command.get("target_generation")),
+                      self.history_generation)
+
+    @staticmethod
+    def _safe_start_error(exc):
+        kind = type(exc).__name__
+        safe = {"PermissionError": "Permission denied while resuming instance",
+                "OSError": "Could not save instance state before resuming",
+                "RuntimeError": "Trading cycle could not be resumed"}
+        return safe.get(kind, "Trading cycle could not be resumed")
 
     def _reset(self, command, prior):
         self.telemetry.pause_for_reset()
         if not self.stopped:
             self._fail_reset(command, "Instance must be stopped before reset")
             return
+        self._set_runtime_status("RESETTING")
         if getattr(self.bot, "busy", False) or self.bot.active():
             try:
                 self.bot.tick(force=True)
@@ -451,6 +518,7 @@ class InstanceControl:
         self.stopped = False
         self.confirmed_stop = False
         self.bot.resume_trading()
+        self._set_runtime_status("LIVE")
         if self.after_resume:
             self.after_resume()
         self.telemetry.resume_after_reset(self.history_generation)
@@ -476,12 +544,13 @@ class InstanceControl:
     def _fail_command(self, command, error):
         """Persist and acknowledge a safe command failure without side effects."""
         command_id = command["commandId"]
+        safe_error = " ".join(str(error or "Command failed").split())[:160]
+        self.marker.setdefault("commands", {})[command_id] = {
+            "status": "failed", "command": dict(command), "error": safe_error}
+        self._save_marker()
         try:
-            self._ack(command, "failed", error,
+            self._ack(command, "failed", safe_error,
                       preserve_generation=command.get("command") == "START")
         except Exception:
             return
         self._failed_commands.add(command_id)
-        self.marker.setdefault("commands", {})[command_id] = {
-            "status": "failed", "command": dict(command), "error": str(error)[:160]}
-        self._save_marker()

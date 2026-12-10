@@ -3110,13 +3110,19 @@ def run_live(c,once=False,check=False):
         get=api.get
         progress=dict(start=time.monotonic(),last=0.,requests=0)
         dashboard=Dashboard()
+        def dashboard_status():
+            # The command worker and the source scanner can replace `last`;
+            # lifecycle state belongs to the instance and is reapplied before
+            # each frame is rendered.
+            bot.last["instance_status"] = getattr(bot, "instance_status", "LIVE")
+            return bot.last
         def show_progress(force=False):
             now=time.monotonic()
             if not force and now-progress['last']<5:return
             progress['last']=now
             size=shutil.get_terminal_size((180,44));tty=sys.stdout.isatty()
             if tty:
-                print(dashboard.frame(render(store,c,bot.last,0,size.lines,size.columns,
+                print(dashboard.frame(render(store,c,dashboard_status(),0,size.lines,size.columns,
                       color=True,hyperlinks=True),size.columns,size.lines),end='',flush=True)
         def servicing_get(*args,**kwargs):
             progress['requests']+=1
@@ -3207,7 +3213,7 @@ def run_live(c,once=False,check=False):
                     bot.last=dict(errors=bot.new_errors(),counts={},scanned_at=time.time())
                     bot.last['errors'].append('LIVE cycle: '+str(exc))
                 size=shutil.get_terminal_size((180,44));tty=sys.stdout.isatty()
-                output=render(store,c,bot.last,0,size.lines if tty else None,size.columns,color=tty,hyperlinks=tty)
+                output=render(store,c,dashboard_status(),0,size.lines if tty else None,size.columns,color=tty,hyperlinks=tty)
                 print(dashboard.frame(output,size.columns,size.lines) if tty else output,end='' if tty else '\n',flush=True)
                 if once:break
                 wake=time.monotonic()+c['poll_seconds']
