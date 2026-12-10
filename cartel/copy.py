@@ -1878,10 +1878,14 @@ class Copier:
                 count=old.get('count',0)+1 if old.get('signature')==signature else 1
                 wanted=target
                 observations[cid]=dict(signature=signature,count=count,target=wanted)
+                fresh_snapshot=(snapshot_at is not None and
+                    0<=time.time()-snapshot_at<=30)
                 from .reconcile import verified_snapshot
-                if (count<2 and pos['token'] not in getattr(self,'_confirmed_activity_tokens',set())
-                        and not verified_snapshot(self.store.state,pos.get('event_key'),snapshot_at,time.time(),
-                            max_age=180 if callable(getattr(self,'refresh_event_targets',None)) else 60)):continue
+                if (not fresh_snapshot and
+                        pos['token'] not in getattr(self,'_confirmed_activity_tokens',set()) and
+                        not verified_snapshot(self.store.state,pos.get('event_key'),snapshot_at,time.time(),
+                            max_age=180 if callable(getattr(self,'refresh_event_targets',None)) else 60)):
+                    continue
                 if rate_limit_active():
                     counts['rate_limited']+=1;counts['source_exit_waiting']+=1
                     exit_wait(pos,'temporary rate limit',requested=f'{qty:.2f}')
@@ -1962,6 +1966,8 @@ class Copier:
             n=previous.get('count',0)+1 if previous.get('signature')==signature else 1
             observations[cid]=dict(signature=signature,count=n)
             confirmed_activity=pos['token'] in getattr(self,'_confirmed_activity_tokens',set())
+            fresh_snapshot=(snapshot_at is not None and
+                0<=time.time()-snapshot_at<=30)
             verified_snapshot=bool(scale and snapshot_at is not None
                 and 0<=time.time()-snapshot_at<=60
                 and scale.get('budget_snapshot_at')==snapshot_at
@@ -1969,7 +1975,7 @@ class Copier:
                 and pos.get('event_key') not in self.store.state.get('event_budget_waiting',{}))
             # Activity reconciliation and an accepted complete event snapshot
             # already confirm the exit; do not require another polling cycle.
-            if n<2 and not (confirmed_activity or verified_snapshot):
+            if not (confirmed_activity or fresh_snapshot or verified_snapshot):
                 continue
             try:
                 payout=self.api.settlement(cid,pos['token'])
@@ -2864,7 +2870,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.61',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.62',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
