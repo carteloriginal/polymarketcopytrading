@@ -476,6 +476,47 @@ class SignalWatch:
             finally:
                 self.busy=False;self.bot._source_watch_suspended=suspended
 
+    def reconcile_active_positions(self, holdings):
+        """Recover source positions that stayed open while this bot was offline.
+
+        Startup deliberately avoids replaying old activity as new trades. Use
+        current source inventory to discover candidate events, then reconstruct
+        each event from confirmed trade history before attempting an entry.
+        Closed markets never enter this path, and consume() still applies the
+        normal market, price, balance and category checks.
+        """
+        bot=self.bot;now=time.time();wallets={name:wallet.lower() for name,wallet in bot.traders}
+        running=set(self.jobs.values())
+        for name,rows in holdings:
+            wallet=wallets.get(name)
+            if not wallet or not bot.source_entry_allowed(name):continue
+            events=set()
+            for row in rows or []:
+                if float(row.get('size') or 0)<=.05:continue
+                event=str(row.get('_event_key') or '')
+                condition=str(row.get('conditionId') or row.get('condition_id') or '')
+                if not condition:continue
+                if not event:
+                    from .market_event import basket_key
+                    parent=str(row.get('event_slug') or row.get('eventSlug') or '')
+                    market_slug=str(row.get('_market_slug') or row.get('slug') or row.get('marketSlug') or '')
+                    event=basket_key(parent,market_slug,condition) if parent else 'market:'+condition
+                local=bot.store.state.get('positions',{}).get(condition,{})
+                if local.get('status')=='open' or condition in bot.pending():continue
+                events.add(event)
+            for event in sorted(events):
+                signal=(wallet,event);proof_key=wallet+'|'+event
+                if bot.active_event({'event_key':event}):continue
+                if event in bot.store.state.get('manual_event_exits',{}):continue
+                if proof_key in bot.store.state.get('activity_proofs',{}):continue
+                if proof_key in bot.store.state.get('skipped_source_events',{}):continue
+                if signal in running or self.next_at.get(signal,0)>now:continue
+                if self.event_order_in_progress(event):continue
+                if len(self.jobs)>=2:break
+                self.jobs[self.pool.submit(self.fetch,wallet,event)]=signal
+                running.add(signal);self.attempted[signal]=now
+                self.record(signal,'checking')
+
     def publish(self):
         """Current signal counters, independent of cash and portfolio census."""
         now=time.time();bot=self.bot

@@ -1794,14 +1794,6 @@ class Copier:
                 activity_targets={condition:dict(source=source,factor=factor,remaining=remaining)})
         finally:self._confirmed_activity_tokens=set()
         for error in errors:getattr(self,'error_logger',lambda _:None)(error)
-        if scale.get('source')==source:
-            updated=dict(scale)
-            sizes=dict(scale.get('budget_source_sizes',{}));sizes[source_key]=remaining
-            updated.update(budget_source_sizes=sizes,budget_snapshot_at=time.time())
-            self.store.commit('EVENT_BUDGET_SCALE',dict(event_key=event,event_scale_record=updated))
-        else:
-            sizes=dict(pos.get('source_sizes',{}));sizes[source]=remaining
-            self.store.commit('SOURCE_BASELINE',dict(condition=condition,sizes=sizes))
         runtime=getattr(self,'runtime',None)
         if runtime and hasattr(runtime,'info'):
             runtime.info('ACTIVITY source SELL %s | %s | activity=%s | copied_target=%.4f',
@@ -1958,6 +1950,8 @@ class Copier:
                         reason=('event budget rebalance' if scale and scale.get('budget_policy') and
                                 all(remaining[n]>=baseline[n] for n in sources) else 'source partial exit'),
                         rebalance=bool(scale),source_target=wanted if scale else None,
+                        source_name=direct.get('source') if direct else None,
+                        source_remaining=direct.get('remaining') if direct else None,
                         direct_source_sell=bool(direct)))
                     submitted=any(oid not in prior_orders and order.get('condition')==cid
                         and order.get('side')=='SELL' for oid,order in self.store.state.get('live_orders',{}).items())
@@ -2180,7 +2174,8 @@ class Copier:
                 if wallet in self.store.state.get('excluded_sources', {}):
                     continue
                 holdings.append((name, self.source_positions(name, wallet)))
-            groups, blocked = self.entry_groups(self.filter_sources(holdings, counts))
+            eligible_holdings=self.filter_sources(holdings,counts)
+            groups, blocked = self.entry_groups(eligible_holdings)
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             # Don't purchase from an incomplete watchlist: unseen trader may
             # hold the opposite side. Existing inventory is still monitored.
@@ -2198,6 +2193,13 @@ class Copier:
             reconcile_event_owners(self,holdings,counts,errors)
             from .events import refresh_event_intents
             refresh_event_intents(self,holdings)
+        # Activity cursors skip old trades on restart to avoid replaying closed
+        # markets. Recover only source positions that are open now; SignalWatch
+        # rebuilds their current inventory from confirmed activity and applies
+        # the stale-entry price guard before any order can be submitted.
+        signal_watch=getattr(self,'signal_watch',None)
+        if signal_watch:
+            signal_watch.reconcile_active_positions(eligible_holdings)
         for pos in self.store.opened():
             pos['current_source_count']=len({name for name,rows in holdings for x in rows
                 if x.get('conditionId')==pos['condition'] and str(x.get('asset'))==pos['token']

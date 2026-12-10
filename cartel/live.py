@@ -834,6 +834,30 @@ class LiveStore(Store):
                 event='SELL' if closing else 'PARTIAL_SELL'
                 if closing:pos['dust_quantity']=dust # unsellable rounding remainder, valued at zero
                 super().apply(dict(e,type=event,data=data))
+                sale=order.get('sale',{})
+                if (sale.get('direct_source_sell') and sale.get('source_name')
+                        and sale.get('source_remaining') is not None):
+                    source=str(sale['source_name'])
+                    remaining=max(0.,number(sale['source_remaining']))
+                    target=max(0.,number(sale.get('source_target')))
+                    allowance=accepted_buy_excess(s,pos)
+                    # A partially filled FAK must remain eligible for another
+                    # reconciliation. Advance the source baseline only when
+                    # the confirmed fills brought our holding to its target.
+                    if pos.get('status')!='open' or pos['quantity']<=target+allowance+.010001:
+                        event_key=str(pos.get('event_key') or '')
+                        scale=s.setdefault('event_scales',{}).get(event_key,{})
+                        if scale.get('source')==source:
+                            source_sizes=dict(scale.get('budget_source_sizes',{}))
+                            source_key=next((key for key in (cid,cid.split('|',1)[0])
+                                             if key in source_sizes),cid)
+                            source_sizes[source_key]=remaining
+                            scale['budget_source_sizes']=source_sizes
+                            scale['budget_snapshot_at']=e['at']
+                        else:
+                            source_sizes=dict(pos.get('source_sizes',{}))
+                            source_sizes[source]=remaining
+                            pos['source_sizes']=source_sizes
             row=order.get('row',{})
             event_type='BUY' if order['side']=='BUY' else 'SELL'
             event_tokens=(qty-fee/p['price'] if order['side']=='BUY' and order.get('version')==1 else qty)
@@ -2407,7 +2431,7 @@ class LiveCopier(Copier):
             if qty>available:qty=down(available,.01)
             if qty<.01:return
             sale={k:data[k] for k in ('reason','rotation_token','rotation_sources','rebalance','source_target',
-                                      'direct_source_sell') if k in data}
+                                      'source_name','source_remaining','direct_source_sell') if k in data}
             sale['close_all']=kind=='SELL'
             self.submit(cid,pos['token'],'SELL',floor,qty,False,pos,sale=sale)
         elif kind=='SETTLE':
