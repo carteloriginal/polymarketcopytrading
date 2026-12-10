@@ -223,6 +223,9 @@ def apply_instance_config(config, remote):
     config["copy_event_combinations"] = copy_combos
     config["_server_assigned_ratio"] = True
     config["_license_config_updated_at"] = remote.get("updatedAt")
+    is_stopped = remote.get("isStopped", False)
+    if not isinstance(is_stopped, bool):
+        raise LicenseError("License API returned an invalid instance control state")
     generation = remote.get("historyGeneration", 0)
     if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
         raise LicenseError("License API returned an invalid history generation")
@@ -254,8 +257,14 @@ def apply_instance_config(config, remote):
                 or isinstance(target_generation, bool) or not isinstance(target_generation, int)
                 or target_generation < 0):
             raise LicenseError("License API returned an invalid instance command")
-        commands.append({"commandId": str(parsed_id), "instanceNo": command_instance,
-                         "command": command, "targetGeneration": target_generation})
+        normalized_command = {"commandId": str(parsed_id), "instanceNo": command_instance,
+                              "command": command, "targetGeneration": target_generation}
+        if command == "RESET":
+            start_after_reset = item.get("startAfterReset", False)
+            if not isinstance(start_after_reset, bool) or start_after_reset:
+                raise LicenseError("License API returned an unsafe RESET command")
+            normalized_command["startAfterReset"] = False
+        commands.append(normalized_command)
     config["history_generation"] = generation
     config["commands"] = commands
     return config
@@ -619,7 +628,8 @@ class LicenseSession:
                 # edited an assignment or its copy policy in the web panel.
                 source_assignment_fields={"trader","traders","assignedTraders",
                                           "ratio","marketCategories","marketFilters",
-                                          "copyCombos","commands","historyGeneration"}
+                                          "copyCombos","commands","historyGeneration",
+                                          "isStopped"}
                 if changed and not changed <= source_assignment_fields:
                     self._fatal = "Server instance configuration changed; restart this robot to apply it"
                     self._active = False

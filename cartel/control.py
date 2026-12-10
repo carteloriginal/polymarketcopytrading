@@ -80,11 +80,14 @@ class InstanceControl:
         self._failed_commands = set()
         self.operation_lock = getattr(bot,"_control_cycle_lock",None)
         self.history_generation = int(getattr(guard, "history_generation", 0))
-        self.stopped = bool(self.marker.get("stopped", False))
+        remote_config = getattr(guard, "config", {})
+        server_stopped = isinstance(remote_config, dict) and remote_config.get("isStopped") is True
+        marker_stopped = self.marker.get("stopped")
+        self.stopped = bool(marker_stopped if isinstance(marker_stopped, bool) else server_stopped)
         # Older builds only persisted `stopped` plus an applied command ID.
-        # Since RESET always resumes trading, that legacy state represents an
-        # acknowledged STOP and can safely authorize a START.
+        # A completed STOP or RESET can authorize a later explicit START.
         self.confirmed_stop = bool(self.marker.get("confirmedStop", False) or
+            (self.stopped and server_stopped) or
             (self.stopped and any(item.get("status") == "applied"
                                   for item in self.marker.get("commands", {}).values())))
         self._set_runtime_status("IDLE" if self.stopped else "LIVE")
@@ -447,6 +450,8 @@ class InstanceControl:
                 "status": "start_resumed", "command": dict(command)}
             self._set_runtime_status("LIVE")
             self._save_marker()
+        if self.after_resume:
+            self.after_resume()
         self._log("CONTROL start_resumed | stage=running | httpStatus=not_applicable | errorCode=none | instanceNo=%s | command=START | commandId=%s | targetGeneration=%s | historyGeneration=%s",
                   self.instance_no, command_id,
                   command.get("targetGeneration", command.get("target_generation")),
@@ -533,12 +538,12 @@ class InstanceControl:
         except Exception:
             return
         self.marker.setdefault("commands", {})[command_id] = {"status": "applied"}
-        self.stopped = False
-        self.confirmed_stop = False
-        self.bot.resume_trading()
-        self._set_runtime_status("LIVE")
-        if self.after_resume:
-            self.after_resume()
+        # RESET only clears history and local logs. Keep the trading gate
+        # closed until the user explicitly sends a START command.
+        self.stopped = True
+        self.confirmed_stop = True
+        self.bot.pause_trading()
+        self._set_runtime_status("IDLE")
         self.telemetry.resume_after_reset(self.history_generation)
         self._logs_identity = self._directory_identity()
         self._save_marker()

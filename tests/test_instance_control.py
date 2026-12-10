@@ -160,13 +160,17 @@ class InstanceControlTests(unittest.TestCase):
         self.guard.commands = [reset]
         self.guard.ack_generation = 2
         self.control.process_one()
-        self.assertFalse(self.bot.paused)
+        self.assertTrue(self.bot.paused)
+        self.assertEqual(self.bot.resume_calls, 0)
+        self.assertEqual(self.bot.instance_status, "IDLE")
         self.assertEqual(self.reset_count, 1)
         self.assertEqual(self.guard.history_generation, 2)
         self.assertFalse((self.logs / "old.log").exists())
         self.assertTrue((self.root / "instance.yaml").exists())
         self.assertEqual(self.guard.acks[-1][1], "applied")
         self.control.process_one()  # Same command remains in a stale config response.
+        self.assertTrue(self.bot.paused)
+        self.assertEqual(self.bot.resume_calls, 0)
         self.assertEqual(self.reset_count, 1)
         self.assertEqual(self.guard.acks[-1][1], "applied")
 
