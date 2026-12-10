@@ -2349,12 +2349,12 @@ class LiveCopier(Copier):
             if pos.get('status')!='open':return
             desired=data.get('quantity',pos['quantity'])
             from .reconcile import active_event_orders
-            if data.get('rebalance') and active_event_orders(self.store.state,pos.get('event_key')):return
+            if (data.get('rebalance') and not data.get('direct_source_sell')
+                    and active_event_orders(self.store.state,pos.get('event_key'))):return
             if data.get('rebalance'):
-                # _follow_sources already computed this target from a complete,
-                # accepted owner snapshot. Re-fetching the whole event here
-                # delayed the sale and rejected confirmed exits when the source
-                # had just closed its final event position.
+                # The caller has a target from either a complete owner snapshot
+                # or a confirmed SELL transaction. Re-fetching the event here
+                # delays execution and can reject a source that just exited.
                 source_target=data.get('source_target')
                 if source_target is None:
                     getattr(self,'error_logger',lambda _:None)(
@@ -2406,7 +2406,8 @@ class LiveCopier(Copier):
             # available balance rather than waiting or overselling.
             if qty>available:qty=down(available,.01)
             if qty<.01:return
-            sale={k:data[k] for k in ('reason','rotation_token','rotation_sources','rebalance','source_target') if k in data}
+            sale={k:data[k] for k in ('reason','rotation_token','rotation_sources','rebalance','source_target',
+                                      'direct_source_sell') if k in data}
             sale['close_all']=kind=='SELL'
             self.submit(cid,pos['token'],'SELL',floor,qty,False,pos,sale=sale)
         elif kind=='SETTLE':

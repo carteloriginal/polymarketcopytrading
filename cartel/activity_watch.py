@@ -370,7 +370,7 @@ class ActivityWatch:
         state=self.bot.store.state;record=dict(state['activity_cursors'][wallet])
         seen=dict(record.get('seen',{}));pending=dict(record.get('pending',{}))
         combo_seen=dict(record.get('combo_seen',{}));combo_pending=dict(record.get('combo_pending',{}))
-        combo_rows=[];fast_trades=collections.defaultdict(list);fast_last_side={}
+        combo_rows=[];fast_trades=collections.defaultdict(list);fast_last_side={};confirmed_sells=[]
         for r in rows:
             at=float(r['timestamp'])
             key=hashlib.sha256(json.dumps(r,sort_keys=True).encode()).hexdigest()
@@ -485,6 +485,15 @@ class ActivityWatch:
             old=pending.get(event,{})
             activity_ref=str(r.get('transactionHash') or r.get('transaction_hash') or
                              r.get('id') or key[:16])[:24]
+            if r['side']=='SELL':
+                try:sell_size=float(r.get('size'))
+                except (TypeError,ValueError):sell_size=0.
+                if math.isfinite(sell_size) and sell_size>0:
+                    confirmed_sells.append(dict(event=event,conditionId=str(condition_id or ''),
+                        asset=token,size=sell_size,timestamp=at,activityId=activity_ref,
+                        dedupeId=key,
+                        title=r.get('title') or r.get('question') or '',
+                        slug=r.get('slug') or r.get('marketSlug') or ''))
             getattr(self.bot,'error_logger',lambda _:None)(
                 f'ACTIVITY detected {wallet} | {event} | {r["side"]} | '
                 f'id={activity_ref} | age {max(0,time.time()-at):.1f}s')
@@ -543,6 +552,7 @@ class ActivityWatch:
             legs=[dict(condition=row['conditionId'],token=row['asset']) for row in positions]
             for row in positions:row['_event_legs']=legs
             entries.append((event,time.time(),positions))
+        self.last_confirmed_sells=sorted(confirmed_sells,key=lambda row:row['timestamp'])
         return entries
 
     def service(self):
@@ -796,6 +806,18 @@ class ActivityWatch:
                                 getattr(bot,'error_logger',lambda _:None)(
                                     f'ACTIVITY direct entry failed {wallet} | {fresh_event} | '
                                     f'{type(exc).__name__}: {str(exc)[:180]}')
+                    if kind=='poll':
+                        # A confirmed source SELL is actionable on its own.
+                        # Route it directly; event replay remains a later
+                        # reconciliation path and cannot delay this attempt.
+                        source_name=names.get(str(wallet).lower())
+                        for sale in getattr(self,'last_confirmed_sells',[]):
+                            try:bot.follow_confirmed_source_sell(source_name,sale)
+                            except Exception as exc:
+                                getattr(bot,'error_logger',lambda _:None)(
+                                    f'ACTIVITY direct sell failed {wallet} | '
+                                    f'{sale.get("activityId") or "unknown"} | '
+                                    f'{type(exc).__name__}: {str(exc)[:160]}')
                     if kind=='recovery':self.recovered_wallets.add(wallet)
                 elif kind=='event_snapshot':
                     phase='apply confirmed event activity'

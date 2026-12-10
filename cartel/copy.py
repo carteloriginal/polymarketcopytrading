@@ -847,6 +847,12 @@ class Store:
         elif e['type'] == 'SOURCE_BASELINE':
             pos=s['positions'][p['condition']]
             pos['source_sizes']=p['sizes']
+        elif e['type'] == 'SOURCE_SELL_ACTIVITY':
+            seen=s.setdefault('source_sell_activity_ids',{})
+            key=str(p.get('key') or '')
+            if key:seen[key]=e['at']
+            if len(seen)>20000:
+                for old in sorted(seen,key=seen.get)[:len(seen)-16000]:seen.pop(old,None)
         elif e['type'] == 'SOURCE_ADD_BASELINE':
             s['positions'][p['condition']]['source_add_sizes']=p['sizes']
         elif e['type'] == 'ADD_BUY':
@@ -1729,19 +1735,94 @@ class Copier:
             except (requests.RequestException,TimeoutError,ValueError,KeyError,TypeError) as exc:
                 errors.append(f'source event add {key}: {exc}')
 
-    def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None,event_keys=None):
-        """Follow complete source snapshots; never infer an exit from a failed scan."""
+    def follow_confirmed_source_sell(self, source, trade):
+        """Start copying one confirmed source SELL without waiting for a basket snapshot."""
+        if not source or not isinstance(trade,dict):return False
+        try:
+            condition=str(trade.get('conditionId') or '')
+            token=str(trade.get('asset') or '')
+            sold=float(trade.get('size') or 0)
+        except (TypeError,ValueError):return False
+        if not condition or not token or not math.isfinite(sold) or sold<=0:return False
+        dedupe=str(trade.get('dedupeId') or '')
+        dedupe_key=(str(source).lower()+'|'+dedupe) if dedupe else ''
+        if dedupe_key and dedupe_key in self.store.state.get('source_sell_activity_ids',{}):return False
+        event=str(trade.get('event') or '')
+        candidates=[p for p in self.store.opened()
+            if str(p.get('condition','')).split('|',1)[0].lower()==condition.lower()
+            and str(p.get('token') or '')==token
+            and source in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))]
+        pos=next((p for p in candidates if p.get('event_key')==event),None)
+        if pos is None and len(candidates)==1:pos=candidates[0]
+        if not pos:return False
+        if float(pos.get('opened_at') or 0)>float(trade.get('timestamp') or 0):
+            return False # Do not apply source sales that predate our copied entry.
+        condition=str(pos['condition']);event=str(pos.get('event_key') or event or '')
+        scale=self.store.state.get('event_scales',{}).get(event,{})
+        factor=scale.get('factor') if scale.get('source')==source else pos.get('copy_ratio')
+        if factor is None:
+            from .trader_scale import configured_multiplier
+            factor=configured_multiplier(self,source)
+        try:factor=float(factor)
+        except (TypeError,ValueError):return False
+        if not math.isfinite(factor) or factor<=0:return False
+        if dedupe_key:self.store.commit('SOURCE_SELL_ACTIVITY',dict(key=dedupe_key))
+        from .copy import logical_position_quantity
+        source_sizes=scale.get('budget_source_sizes',{}) if scale.get('source')==source else {}
+        source_key=next((key for key in (condition,condition.split('|',1)[0]) if key in source_sizes),condition)
+        before=source_sizes.get(source_key)
+        position_sizes=pos.get('source_sizes',{})
+        if before is None:before=position_sizes.get(source)
+        if before is None:before=logical_position_quantity(self.store.state,pos)/factor
+        try:before=max(0.,float(before))
+        except (TypeError,ValueError):before=logical_position_quantity(self.store.state,pos)/factor
+        remaining=max(0.,before-sold)
+        # The source trade itself establishes the new target. A synthetic
+        # one-leg observation lets the established book, balance, slippage,
+        # and order-confirmation checks execute it without asking for sibling
+        # source positions or a complete event snapshot.
+        row=None
+        if remaining>.05:
+            row=dict(conditionId=condition,asset=token,size=remaining,
+                _event_key=event,_event_market_group=event,_event_legs=[dict(condition=condition,token=token)])
+        holdings=[(source,[row] if row else [])]
+        counts=collections.Counter();errors=[]
+        self._confirmed_activity_tokens={token}
+        try:
+            self._follow_sources(holdings,{},counts,errors,only_conditions={condition},
+                snapshot_at=time.time(),event_keys={event} if event else None,
+                activity_targets={condition:dict(source=source,factor=factor,remaining=remaining)})
+        finally:self._confirmed_activity_tokens=set()
+        for error in errors:getattr(self,'error_logger',lambda _:None)(error)
+        if scale.get('source')==source:
+            updated=dict(scale)
+            sizes=dict(scale.get('budget_source_sizes',{}));sizes[source_key]=remaining
+            updated.update(budget_source_sizes=sizes,budget_snapshot_at=time.time())
+            self.store.commit('EVENT_BUDGET_SCALE',dict(event_key=event,event_scale_record=updated))
+        else:
+            sizes=dict(pos.get('source_sizes',{}));sizes[source]=remaining
+            self.store.commit('SOURCE_BASELINE',dict(condition=condition,sizes=sizes))
+        runtime=getattr(self,'runtime',None)
+        if runtime and hasattr(runtime,'info'):
+            runtime.info('ACTIVITY source SELL %s | %s | activity=%s | copied_target=%.4f',
+                'submitted' if counts.get('sold') else 'target recorded',
+                pos.get('title') or condition,str(trade.get('activityId') or 'unknown'),factor*remaining)
+        return bool(counts.get('sold'))
+
+    def _follow_sources(self, holdings, groups, counts, errors, *, only_conditions=None, snapshot_at=None,event_keys=None,activity_targets=None):
+        """Follow source snapshots or a confirmed per-token SELL activity."""
         from .reconcile import sell_quantity
         if not self.c.get('follow_source_changes'):
             return
         from .reconcile import InventoryWait,record_inventory_wait
-        if getattr(self,'merger',None):
+        if activity_targets is None and getattr(self,'merger',None):
             try:self.merger.follow(holdings,snapshot_at)
             except InventoryWait as exc:
                 if exc.condition:record_inventory_wait(self.store,None,exc.condition,exc)
             except Exception as exc:errors.append('merge: '+str(exc)[:240])
-        from .budget import update_scales
-        update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at,event_keys=event_keys)
+        if activity_targets is None:
+            from .budget import update_scales
+            update_scales(self,holdings,time.time() if snapshot_at is None else snapshot_at,event_keys=event_keys)
         by_name=dict(holdings)
         observations=self.store.state.setdefault('source_exit_observations',{})
         wait_logs=getattr(self,'_source_exit_wait_logs',{})
@@ -1758,9 +1839,13 @@ class Copier:
             cid=pos['condition']; sources=pos.get('sources',[])
             if event_keys is not None and pos.get('event_key') not in event_keys:continue
             scale=self.store.state.get('event_scales',{}).get(pos.get('event_key'))
+            direct=(activity_targets or {}).get(cid)
+            if direct:
+                scale=dict(source=direct['source'],factor=direct['factor'])
+                sources=[direct['source']]
             if scale:sources=[scale['source']]
             if scale and snapshot_at is not None and snapshot_at<scale.get('budget_snapshot_at',0):continue
-            if self.event_busy(cid):continue
+            if not direct and self.event_busy(cid):continue
             if only_conditions is not None and cid not in only_conditions:continue
             if snapshot_at is not None and snapshot_at<pos.get('source_check_at',0):continue
             if not sources or any(name not in by_name for name in sources):
@@ -1771,23 +1856,28 @@ class Copier:
             remaining={name:sum(number(x.get('size',0)) for x in by_name[name]
                        if x.get('conditionId')==cid and str(x.get('asset'))==pos['token']
                        and number(x.get('size',0))>0.05) for name in sources}
+            if direct:remaining[direct['source']]=direct['remaining']
             if any(remaining.values()):
                 if (scale and scale.get('budget_migration_baseline') and
                         remaining[scale['source']]==scale['budget_source_sizes'].get(cid)):
                     observations.pop(cid,None)
                     continue # An unchanged legacy leg must not be sold by migration.
                 baseline=pos.get('source_sizes')
-                if not baseline or any(baseline.get(name,0)<=0 for name in sources):
+                if not direct and (not baseline or any(baseline.get(name,0)<=0 for name in sources)):
                     # Old positions have no reliable historical quantities: start observing now.
                     if all(remaining.values()):
                         self.store.commit('SOURCE_BASELINE',dict(condition=cid,sizes=remaining))
                     observations.pop(cid,None);continue
-                baseline_total=sum(baseline[n] for n in sources)
-                held=(sum(min(1.,remaining[n]/baseline[n])*baseline[n] for n in sources)/baseline_total
-                      if baseline_total>0 else 0.)
-                steps=min(4,math.floor((1-held+1e-9)/.2))
-                initial=pos.get('initial_quantity',pos['quantity'])
-                qty=pos['quantity']-initial*(1-steps*.2)
+                if direct:
+                    steps=0
+                    qty=0.
+                else:
+                    baseline_total=sum(baseline[n] for n in sources)
+                    held=(sum(min(1.,remaining[n]/baseline[n])*baseline[n] for n in sources)/baseline_total
+                          if baseline_total>0 else 0.)
+                    steps=min(4,math.floor((1-held+1e-9)/.2))
+                    initial=pos.get('initial_quantity',pos['quantity'])
+                    qty=pos['quantity']-initial*(1-steps*.2)
                 if scale:
                     from .reconcile import quantity_delta
                     qty=quantity_delta(scale['factor']*remaining[scale['source']],pos['quantity'],accepted_buy_excess(self.store.state,pos)).sell
@@ -1809,7 +1899,7 @@ class Copier:
                 if (count<2 and pos['token'] not in getattr(self,'_confirmed_activity_tokens',set())
                         and not verified_snapshot(self.store.state,pos.get('event_key'),snapshot_at,time.time(),
                             max_age=180 if callable(getattr(self,'refresh_event_targets',None)) else 60)):continue
-                if scale and count>=2 and old.get('target') is not None:
+                if scale and not direct and count>=2 and old.get('target') is not None:
                     # Confirm the reduction common to both snapshots. Requiring
                     # the exact same floating-point target starves sales when a
                     # busy leader changes quantities on every poll.
@@ -1862,11 +1952,18 @@ class Copier:
                         exit_wait(pos,'sale would leave an untradeable remainder',
                             requested=f'{qty:.2f}',remaining=f'{rest:.2f}')
                         continue
+                    prior_orders=set(self.store.state.get('live_orders',{}))
                     self.execute('PARTIAL_SELL',dict(condition=cid,quantity=qty,
                         proceeds=proceeds,sale_fees=max(0.,gross-proceeds),
                         reason=('event budget rebalance' if scale and scale.get('budget_policy') and
                                 all(remaining[n]>=baseline[n] for n in sources) else 'source partial exit'),
-                        rebalance=bool(scale),source_target=wanted if scale else None))
+                        rebalance=bool(scale),source_target=wanted if scale else None,
+                        direct_source_sell=bool(direct)))
+                    submitted=any(oid not in prior_orders and order.get('condition')==cid
+                        and order.get('side')=='SELL' for oid,order in self.store.state.get('live_orders',{}).items())
+                    if not submitted:
+                        exit_wait(pos,'sell order was not submitted',requested=f'{qty:.2f}')
+                        continue
                     counts['sold']+=1;observations.pop(cid,None);wait_logs.pop(cid,None)
                 except InventoryWait as exc:
                     record_inventory_wait(self.store,pos.get('event_key'),cid,exc)
@@ -1928,9 +2025,16 @@ class Copier:
                     ids=array(self.api.market(cid).get('clobTokenIds',[]))
                     if len(ids)!=2 or set(ids)!={pos['token'],target}:
                         target=None
+                prior_orders=set(self.store.state.get('live_orders',{}))
                 self.execute('SELL',dict(condition=cid,quantity=qty,proceeds=proceeds,
                     sale_fees=max(0.,liquidation(book,qty,0,pos['exponent'])-proceeds),reason='source exit',
-                    rotation_token=target,rotation_sources=sources))
+                    rotation_token=target,rotation_sources=sources,
+                    direct_source_sell=bool(direct)))
+                submitted=any(oid not in prior_orders and order.get('condition')==cid
+                    and order.get('side')=='SELL' for oid,order in self.store.state.get('live_orders',{}).items())
+                if not submitted:
+                    exit_wait(pos,'sell order was not submitted',requested=f'{qty:.2f}')
+                    continue
                 counts['sold']+=1;observations.pop(cid,None);wait_logs.pop(cid,None)
             except InventoryWait as exc:
                 record_inventory_wait(self.store,pos.get('event_key'),cid,exc)
