@@ -2686,7 +2686,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     runtime_status=str(status.get('instance_status') or 'LIVE').upper()
     if runtime_status not in {'LIVE','IDLE','STARTING','STOPPING','RESETTING'}:
         runtime_status='LIVE'
-    header=[('CRYPTO CARTEL ',CYAN),(runtime_status,YELLOW),(' ИНСТАНС ',GREY),
+    header=[(' CRYPTO CARTEL ROBOT ',CYAN),(runtime_status,YELLOW),(' ИНСТАНС ',GREY),
                 (str(c.get('instance_no') or '—'),GREEN),('  '+header_label('ПОРТФЕЛЬ')+': ',GREY),(balance_text,BLUE),
                 ("  "+header_label('НАЛИЧНЫЕ')+": ",GREY),(f"{s['cash']:.2f}",GREEN),
                 ('  rpnl: ',GREY),(signed_header_value(s['realized']),BLUE if round(float(s['realized']),2)==0 else GREEN if s['realized']>0 else RED),
@@ -2870,7 +2870,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.62',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.63',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''
@@ -2966,9 +2966,9 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
                     required=cells(topic)
                 selected_topics.append(topic);remaining.pop(0);used+=required
             chunks.append(', '.join(selected_topics))
-        lines.append(line(*prefix,*([(chunks[0],SOFT_PURPLE)] if chunks else [])))
+        lines.append(line(*prefix,*([(chunks[0],BLUE)] if chunks else [])))
         for chunk in chunks[1:]:
-            lines.append(line((' ',GREY),(chunk,SOFT_PURPLE)))
+            lines.append(line((' ',GREY),(chunk,BLUE)))
     lines.extend(market_stats)
     configured={t.get('wallet','').lower() for t in c['traders']}
     excluded={w:x for w,x in store.state.get('excluded_sources',{}).items() if wallet_text(w) in configured}
