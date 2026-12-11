@@ -79,6 +79,22 @@ def tracked_source_rows(bot,source):
     return rows
 
 
+def mark_notice_buys(rows,notice):
+    """Tag only the tokens with a confirmed BUY in this activity notice."""
+    buys={str(token):trade for token,trade in (notice.get('tokens') or {}).items()
+          if isinstance(trade,dict) and str(trade.get('side') or '').upper()=='BUY'}
+    for row in rows:
+        token=str(row.get('asset') or row.get('token_id') or '')
+        trade=buys.get(token)
+        try:
+            row['_activity_buy_confirmed']=bool(trade and
+                float(row.get('_activity_last_buy_at') or 0.)>=float(trade.get('at') or 0.)-1e-6)
+        except (TypeError,ValueError):row['_activity_buy_confirmed']=False
+        if trade and row['_activity_buy_confirmed']:
+            row['_activity_signal_id']=trade.get('activity_id') or ''
+    return rows
+
+
 def report_activity_error(bot,message):
     """Surface async activity failures in both the runtime log and dashboard."""
     errors=getattr(bot,'execution_errors',None)
@@ -265,6 +281,16 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
         fresh_buy_keys={(str(r.get('condition_id') or r.get('conditionId') or ''),
                          str(r.get('token_id') or r.get('asset') or ''))
                         for r in fresh_buys}
+        fresh_buy_ids={}
+        for trade in fresh_buys:
+            identity=(str(trade.get('condition_id') or trade.get('conditionId') or ''),
+                      str(trade.get('token_id') or trade.get('asset') or ''))
+            activity_id=str(trade.get('transactionHash') or trade.get('transaction_hash')
+                            or trade.get('id') or hashlib.sha256(
+                                json.dumps(trade,sort_keys=True).encode()).hexdigest())
+            previous=fresh_buy_ids.get(identity)
+            if previous is None or float(trade['timestamp'])>=previous[0]:
+                fresh_buy_ids[identity]=(float(trade['timestamp']),activity_id)
         by_condition={str(m.get('conditionId')):m for m in markets}
         inventory={}
         for trade in sorted(history,key=lambda r:float(r['timestamp'])):
@@ -322,7 +348,8 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
                 outcome=trade.get('outcome') or '',slug=trade.get('slug') or market.get('slug') or '',
                 proxyWallet=wallet,last_event_at=slot['at'],_activity_last_buy_at=slot['last_buy_at'],_event_key=event,
                 _event_market_group=event,_signal_event_match=True,_source_activity_only=True,
-                _activity_buy_confirmed=(condition,token) in fresh_buy_keys))
+                _activity_buy_confirmed=(condition,token) in fresh_buy_keys,
+                _activity_signal_id=fresh_buy_ids.get((condition,token),(0,''))[1]))
         basket_legs=[dict(condition=p['conditionId'],token=p['asset']) for p in positions]
         for row in positions:row['_event_legs']=basket_legs
         # Return the feed's latest timestamp even when a rapid source exit
@@ -550,7 +577,7 @@ class ActivityWatch:
                 f'ACTIVITY detected {wallet} | {event} | {r["side"]} | '
                 f'id={activity_ref} | age {max(0,time.time()-at):.1f}s')
             tokens=dict(old.get('tokens',{}));token=str(r.get('token_id',''))
-            if at>=tokens.get(token,{}).get('at',0):tokens[token]=dict(at=at,side=r['side'])
+            if at>=tokens.get(token,{}).get('at',0):tokens[token]=dict(at=at,side=r['side'],activity_id=activity_ref)
             pending[event]=dict(at=max(at,old.get('at',0)),buy=r['side']=='BUY' or old.get('buy',False),tokens=tokens)
         for item in order_combo_activity(combo_rows):
             item_key=item['dedupe_key'];combo_seen[item_key]=item['timestamp']
@@ -834,37 +861,7 @@ class ActivityWatch:
             try:
                 result=job.result()
                 if kind in ('poll','history','recovery'):
-                    fresh_entries=self.ingest(wallet,result,end,history=kind!='poll')
-                    if kind=='poll' and fresh_entries and getattr(bot,'signal_watch',None):
-                        trader_name=names.get(str(wallet).lower())
-                        for fresh_event,fresh_at,fresh_rows in fresh_entries:
-                            # For a first ordinary-market BUY, the activity
-                            # row itself is the confirmed fill. Dispatch it
-                            # immediately instead of fetching the same history
-                            # again. Numbered Game markets and continuing
-                            # baskets stay on the full audit path.
-                            has_existing=(fresh_event in bot.store.state.get('event_scales',{}) or
-                                any(p.get('event_key')==fresh_event for p in bot.store.opened()) or
-                                any(o.get('event_key')==fresh_event and o.get('status') not in ('complete','aborted')
-                                    for o in bot.store.state.get('event_orders',{}).values()))
-                            if has_existing:continue
-                            try:
-                                bot.signal_watch.consume((wallet,fresh_event),trader_name,fresh_at,fresh_rows)
-                                fresh_buy_tokens={str(row.get('asset') or row.get('token_id') or '')
-                                    for row in fresh_rows if row.get('_activity_buy_confirmed')}
-                                copied_fresh_buy=any(
-                                    position.get('event_key')==fresh_event
-                                    and str(position.get('token') or '') in fresh_buy_tokens
-                                    for position in tracked_source_rows(bot,trader_name))
-                                if (fresh_event not in bot.store.state.get('deferred_cash_entries',{})
-                                        and not copied_fresh_buy):
-                                    saved=dict(bot.store.state['activity_cursors'][wallet])
-                                    notices=dict(saved.get('pending',{}));notices.pop(fresh_event,None)
-                                    saved['pending']=notices;self.save(wallet,saved)
-                            except Exception as exc:
-                                getattr(bot,'error_logger',lambda _:None)(
-                                    f'ACTIVITY direct entry failed {wallet} | {fresh_event} | '
-                                    f'{type(exc).__name__}: {str(exc)[:180]}')
+                    self.ingest(wallet,result,end,history=kind!='poll')
                     if kind=='poll':
                         # A confirmed source SELL is actionable on its own.
                         # Route it directly; event replay remains a later
@@ -889,6 +886,7 @@ class ActivityWatch:
                         retry_audit=True
                         self.due[(kind,wallet,event)]=time.time()+3
                         continue
+                    rows=mark_notice_buys(rows,notice)
                     if bot.c.get('copy_both_outcomes'):rows=bot.api.normalize(rows)
                     bot.trader_source_snapshots=getattr(bot,'trader_source_snapshots',{})
                     bot.trader_source_snapshots[wallet]=(at,rows)
@@ -912,9 +910,26 @@ class ActivityWatch:
                         service_event_intents(bot,[(names[wallet],rows)],groups,counts,errors,
                                               snapshot_at=at,event_keys=event_keys)
                     elif rows and getattr(bot,'signal_watch',None):
-                        # A newly active source position after a local close is
-                        # a fresh entry, even if this event has an old scale.
-                        bot.signal_watch.consume((wallet,event),names.get(wallet),at,rows)
+                        source_name=names.get(wallet)
+                        fresh_unheld_buy=any(p.get('_activity_buy_confirmed') and
+                            not any(local.get('condition')==(p.get('conditionId') or p.get('condition_id'))
+                                     and local.get('token')==str(p.get('asset') or p.get('token_id') or '')
+                                     and local.get('status')=='open' for local in bot.store.opened())
+                            for p in rows)
+                        if owned and has_buy_activity and not fresh_unheld_buy:
+                            # The event trade history is complete for this
+                            # event. Use it to execute an additional source BUY
+                            # without letting its BUY notification authorize
+                            # any source-exit reconciliation.
+                            groups,_=bot.entry_groups([(source_name,rows)])
+                            from .events import service_event_intents
+                            service_event_intents(bot,[(source_name,rows)],groups,counts,errors,
+                                                  snapshot_at=at,event_keys=event_keys)
+                        else:
+                            # A confirmed BUY into a token with no local open
+                            # lot is a fresh full-position entry, even when a
+                            # sibling token keeps the event active.
+                            bot.signal_watch.consume((wallet,event),source_name,at,rows)
                     for error in errors:getattr(bot,'error_logger',lambda _:None)(error)
                 elif kind=='snapshot':
                     phase='apply owner snapshot'

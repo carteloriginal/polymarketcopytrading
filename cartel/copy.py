@@ -1300,10 +1300,13 @@ class Copier:
     def announce_market(self,row):
         key=row.get('event_key') or row['condition']
         position_add=bool(row.get('position_add'))
-        if self.active_event(row) and not position_add:return
+        activity_id=str(row.get('source_activity_id') or '')
+        if self.active_event(row) and not position_add and not activity_id:return
         sources=sorted(row.get('sources',[]))
         ident=(json.dumps(['position_add',key,sources,row.get('announcement_signature')],ensure_ascii=False)
-               if position_add else json.dumps([key,sources],ensure_ascii=False))
+               if position_add else json.dumps(['activity_entry',key,sources,row.get('condition'),
+                                                row.get('token'),activity_id],ensure_ascii=False)
+               if activity_id else json.dumps([key,sources],ensure_ascii=False))
         source_price=row.get('source_entry_price')
         if source_price is None:source_price=row.get('avgPrice',row.get('avg_price'))
         if source_price is None and isinstance(row.get('source_avg'),dict):
@@ -2872,7 +2875,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.67',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.68',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

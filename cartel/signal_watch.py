@@ -635,12 +635,19 @@ class SignalWatch:
         if self.ignore_activity_predating_close(signal,at,rows):return
         if not name or not bot.c['_fresh_entries'].allowed(wallet,event):self.record(signal,'signal_expired_or_revoked');return
         if bot.active_event({'event_key':event}):
-            # A delayed history result can complete after our position opens.
-            # The position and source-addition watcher already own this event;
-            # do not emit another MARKET FOUND/SKIP or schedule an entry retry.
-            self.next_at.pop(signal,None)
-            self.attempted.pop(signal,None)
-            return
+            # An event can already have a sibling position while the source
+            # buys a token this instance does not hold. Copy that confirmed
+            # fresh leg; additions to an already-held token remain with the
+            # event-intent reconciler.
+            fresh_unheld_buy=any(p.get('_activity_buy_confirmed') and
+                not any(local.get('condition')==(p.get('conditionId') or p.get('condition_id'))
+                        and local.get('token')==str(p.get('asset') or p.get('token_id') or '')
+                        and local.get('status')=='open' for local in bot.store.opened())
+                for p in rows)
+            if not fresh_unheld_buy:
+                self.next_at.pop(signal,None)
+                self.attempted.pop(signal,None)
+                return
         if not bot.source_entry_allowed(name):self.record(signal,'unassigned_source');return
         groups,blocked=bot.entry_groups([(name,rows)])
         event_rows=[p for p in rows if p.get('_signal_event_match') and float(p.get('size',0) or 0)>.05]
@@ -851,6 +858,14 @@ class SignalWatch:
                 self.mark_skipped(signal,'CLOB returned 404 for the token order book')
             self.record(signal,'market_filtered',detail);return
         candidates.sort(key=lambda item:bot.entry_rank(item[0]))
+        for candidate_row,_,source_rows in candidates:
+            activity_ids=sorted({str(p.get('_activity_signal_id')) for p in source_rows
+                if p.get('_activity_buy_confirmed') and p.get('_activity_signal_id')})
+            if activity_ids:
+                import hashlib
+                raw='|'.join((event,str(candidate_row.get('condition')),str(candidate_row.get('token')),
+                              *activity_ids))
+                candidate_row['source_activity_id']=hashlib.sha256(raw.encode()).hexdigest()[:24]
         bot.store.state['entry_candidates']=saved+[r for r,_,_ in candidates]
         fast=getattr(bot,'fast_source_groups',{})
         for cid,ps in groups.items():fast[cid]=(at,ps)
