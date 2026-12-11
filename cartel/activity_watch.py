@@ -269,11 +269,9 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
         inventory={}
         for trade in sorted(history,key=lambda r:float(r['timestamp'])):
             if trade.get('type') not in ('TRADE','MERGE'):continue
-            # First-entry sizing is limited to the current process epoch so
-            # recovered old exposure cannot create a new copy. For an already
-            # tracked event, replay the full market history to recover the
-            # exact live source remainder after partial SELLs.
-            if require_fresh_buy and float(trade['timestamp'])<started:continue
+            # A fresh BUY above authorizes this entry; reconstruct the source's
+            # full live token quantity from the whole market history so earlier
+            # buys are included and intervening sells are netted out.
             condition=str(trade.get('condition_id') or trade.get('conditionId') or '')
             if condition not in ids:continue
             try:quantity=float(trade.get('size'))
