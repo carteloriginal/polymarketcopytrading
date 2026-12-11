@@ -6,9 +6,9 @@ import logging
 import os
 import threading
 import time
+from collections import Counter
 
 import requests
-from .api import positions_pagewalk
 from .http import http_session
 from .license import LicenseError, _TemporaryLicenseError
 
@@ -50,9 +50,6 @@ class TelemetryPublisher:
     def __init__(self, store, license_guard, gateway):
         self.store=store
         self.guard=license_guard
-        # Keep telemetry reads off the trading API's request scheduler.
-        from .api import PublicAPI
-        self.api=PublicAPI()
         self.session=http_session()
         self.gateway=gateway
         self.last_sent=0.
@@ -64,8 +61,6 @@ class TelemetryPublisher:
         self.history_reset_pending=False
         self.on_generation=None
         self.ack_pending=[]
-        self._inventory_cache={}
-        self._inventory_cache_seconds=35.
         self.error_logger=lambda message:logging.getLogger("cartel.live").warning(message)
         self.info_logger=logging.getLogger("cartel.live").info
         self._last_failure_signature=None
@@ -142,16 +137,6 @@ class TelemetryPublisher:
         except (TypeError,ValueError,OverflowError):
             return None
 
-    def _inventory(self, token_id):
-        """Return a recent authoritative CLOB token balance for unknown holdings."""
-        now=time.time()
-        cached=self._inventory_cache.get(token_id)
-        if cached and now-cached[0]<self._inventory_cache_seconds:return cached[1]
-        amount=self._number(self.gateway.inventory(token_id))
-        if amount is None:raise ValueError("exchange returned an invalid token balance")
-        self._inventory_cache[token_id]=(now,amount)
-        return amount
-
     @staticmethod
     def _position_rows(state):
         positions=state.get("positions",{})
@@ -160,24 +145,14 @@ class TelemetryPublisher:
         return []
 
     @staticmethod
-    def _api_position_terminal(row):
-        """Treat resolved/redeemable rows as history, not current holdings."""
-        status=str(row.get("status") or "").strip().upper()
-        terminal_status=status in {"ARCHIVED","CLOSED","RESOLVED","REDEEMABLE","SETTLED"}
-        archived=row.get("archived") is True or str(row.get("archived") or "").strip().lower() in ("true","1")
-        redeemable=row.get("redeemable") is True or str(row.get("redeemable") or "").strip().lower() in ("true","1")
-        return terminal_status or archived or redeemable
-
-    @staticmethod
-    def _market_metadata(row):
-        market_id=str(row.get("conditionId") or row.get("condition_id") or "").strip()
-        slug=str(row.get("event_slug") or row.get("eventSlug") or row.get("slug") or "").strip()
-        return {
-            "marketId":market_id,
-            "market":str(row.get("title") or row.get("market") or ""),
-            "marketUrl":("https://polymarket.com/event/"+slug) if slug else "",
-            "outcome":str(row.get("outcome") or ""),
-        }
+    def _event_type_counts(events):
+        counts=Counter()
+        for event in events:
+            if not isinstance(event,dict):continue
+            kind=str(event.get("type") or "unknown").upper()
+            if not kind.isascii() or not kind.replace("_","").isalnum():kind="UNKNOWN"
+            counts[kind]+=1
+        return ",".join(f"{kind}:{counts[kind]}" for kind in sorted(counts)) or "none"
 
     @staticmethod
     def _local_mark(position, fallback):
@@ -202,92 +177,30 @@ class TelemetryPublisher:
         if portfolio is None or now-value_at>150:
             raise ValueError("exchange portfolio value is unavailable or stale")
 
-        # Data API can retain archived positions for a long time. Request only
-        # current OPEN rows here; trading's hedge checks use the broader
-        # include_archived view independently. Prefer the bot's confirmed
-        # ledger for positions it tracks, omit terminal ledger entries, and
-        # verify untracked API rows against CLOB token balances.
-        # This avoids both stale ghost positions and hiding real wallet assets.
-        # Telemetry only needs raw holdings. PublicAPI.positions() also expands
-        # event metadata for trading/hedge checks, which can issue hundreds of
-        # slow Gamma requests for large wallets. Likewise, asking the CLOB for
-        # each token balance one by one can take several minutes. Use the
-        # positive size returned by the OPEN positions endpoint; only fall back
-        # to a CLOB balance lookup if that row omits its size.
-        rows=positions_pagewalk(self.api,self.gateway.wallet,'OPEN',200,include_archived=False)
-        local_rows=self._position_rows(self.store.state)
-        local_by_token={}
-        closed_tokens=set()
-        for local in local_rows:
-            token=str(local.get("token") or "").strip()
-            if not token:continue
-            status=str(local.get("status") or "").lower()
-            if status in ("sold","settled","closed","resolved","voided"):
-                closed_tokens.add(token)
-            elif status=="open":
-                local_by_token[token]=local
-                closed_tokens.discard(token)
-        api_by_token={}
-        for row in rows:
-            token_id=str(row.get("asset") or row.get("token_id") or "").strip()
-            if not token_id:
-                raise ValueError("exchange returned a position without stable identifiers")
-            # The Data API may return resolved claims with status=REDEEMABLE
-            # even for OPEN + include_archived=false. Keep a locally tracked
-            # open position authoritative until its normal reconciliation, but
-            # do not report untracked terminal rows as current positions.
-            if token_id not in local_by_token and self._api_position_terminal(row):
-                continue
-            api_by_token[token_id]=row
+        # Telemetry is per robot instance. Never use wallet-wide position APIs
+        # here: those holdings may belong to manual trades or another bot.
+        # The durable local state is reduced from this instance's confirmed
+        # BUY/SELL/CLOSE journal entries, so it is the source of ownership.
         positions=[]
-        included=set()
-        for token_id,row in api_by_token.items():
-            if token_id in closed_tokens and token_id not in local_by_token:continue
-            metadata=self._market_metadata(row)
-            local=local_by_token.get(token_id)
-            if local is not None:
-                tokens=self._number(local.get("quantity"))
-                average=self._number(local.get("avg_price"))
-                api_mark=self._number(row.get("curPrice") or row.get("current_price"))
-                mark=self._local_mark(local,api_mark)
-            else:
-                raw_size=row.get("current_size")
-                if raw_size is None:raw_size=row.get("size")
-                tokens=self._number(raw_size)
-                if tokens is None:
-                    tokens=self._inventory(token_id)
-                average=self._number(row.get("avgPrice") or row.get("avg_price"))
-                mark=self._number(row.get("curPrice") or row.get("current_price"))
-                current=self._number(row.get("currentValue") or row.get("current_value"))
-                if mark is None and current is not None and tokens>0:mark=current/tokens
-            if tokens is None or tokens<=1e-8:continue
-            if not metadata["marketId"] or average is None or mark is None:
-                raise ValueError("exchange returned an unpriced open position")
-            current=tokens*mark
-            positions.append(dict(metadata,tokenId=token_id,tokens=tokens,
-                averageEntryPrice=average,markPrice=mark,currentValue=current,
-                unrealizedPnl=current-tokens*average))
-            included.add(token_id)
-        # A tracked open position can be absent from the slower Data API. Keep
-        # it in the snapshot using the bot's confirmed remainder and quote.
-        for token_id,local in local_by_token.items():
-            if token_id in included:continue
+        local_rows=[row for row in self._position_rows(self.store.state)
+                    if str(row.get("status") or "").lower()=="open"]
+        for local in local_rows:
+            token_id=str(local.get("token") or "").strip()
             tokens=self._number(local.get("quantity"))
             average=self._number(local.get("avg_price"))
             mark=self._local_mark(local,None)
-            metadata={
-                "marketId":str(local.get("condition") or "").split("|",1)[0],
+            if tokens is None or tokens<=1e-8:continue
+            market_id=str(local.get("condition") or "").split("|",1)[0].strip()
+            if not token_id or not market_id or average is None or mark is None:
+                raise ValueError("tracked open position is missing local identifiers or prices")
+            metadata={"marketId":market_id,
                 "market":str(local.get("market") or local.get("title") or ""),
                 "marketUrl":str(local.get("market_url") or ""),
-                "outcome":str(local.get("outcome") or ""),
-            }
-            if tokens is None or tokens<=1e-8:continue
-            if not metadata["marketId"] or average is None or mark is None:
-                raise ValueError("exchange returned an unpriced open position")
+                "outcome":str(local.get("outcome") or "")}
             current=tokens*mark
             positions.append(dict(metadata,tokenId=token_id,tokens=tokens,
                 averageEntryPrice=average,markPrice=mark,currentValue=current,
-                unrealizedPnl=current-tokens*average))
+                unrealizedPnl=current-tokens*average,instanceManaged=True))
         return {"snapshotAt":int(now),"account":{"portfolioValue":portfolio,"cash":cash,"currency":"USDC","funder":os.environ.get("POLYMARKET_FUNDER","").strip().lower()},"positions":positions}
 
     def publish(self, *, force=False, snapshot_error=None):
@@ -424,9 +337,18 @@ class TelemetryPublisher:
                     body["snapshotError"]=self._safe_snapshot_error(exc)
                     snapshot_problem=exc
             positions=body.get("positions") if isinstance(body.get("positions"),list) else []
+            sent_events=body.get("events") if isinstance(body.get("events"),list) else []
+            local_state=getattr(self.store,"state",{})
+            if not isinstance(local_state,dict):local_state={}
+            tracked_open_positions=sum(
+                1 for row in self._position_rows(local_state)
+                if isinstance(row,dict) and str(row.get("status") or "").lower()=="open"
+                and (self._number(row.get("quantity")) or 0)>1e-8)
             info_logger(
-                "TELEMETRY snapshot | snapshotAt=%s positions=%d queuedEvents=%d buildSeconds=%.2f snapshotError=%s",
-                body.get("snapshotAt"),len(positions),queued,
+                "TELEMETRY snapshot | snapshotAt=%s positionSource=instance_state trackedOpenPositions=%d positions=%d unreportedPositions=%d queuedEvents=%d eventTypes=%s buildSeconds=%.2f snapshotError=%s",
+                body.get("snapshotAt"),tracked_open_positions,len(positions),
+                max(0,tracked_open_positions-len(positions)),queued,
+                self._event_type_counts(sent_events),
                 time.monotonic()-snapshot_started,bool(body.get("snapshotError")))
             # Avoid sending a token near its 90-second expiry. The license
             # key is used only by the refresh endpoint; metrics receives the
@@ -485,6 +407,11 @@ class TelemetryPublisher:
                 accepted=result.get("acceptedEventIds",[])
                 accepted_ids=([event_id for event_id in accepted if isinstance(event_id,str)]
                               if isinstance(accepted,list) else [])
+                sent_by_id={event.get("eventId"):str(event.get("type") or "unknown").upper()
+                            for event in sent_events
+                            if isinstance(event,dict) and isinstance(event.get("eventId"),str)}
+                accepted_sent_ids=set(accepted_ids).intersection(sent_by_id)
+                accepted_types=Counter(sent_by_id[event_id] for event_id in accepted_sent_ids)
                 response_summary={}
                 for key in ("snapshotAccepted","accepted","rejected","code"):
                     value=result.get(key)
@@ -492,7 +419,12 @@ class TelemetryPublisher:
                         response_summary[key]=value
                     elif isinstance(value,str) and __import__('re').fullmatch(r'[A-Za-z0-9_.-]{1,80}',value):
                         response_summary[key]=value
-                response_summary["acceptedEventIds"]=accepted_ids
+                response_summary["sentEventCount"]=len(sent_by_id)
+                response_summary["sentEventTypes"]=self._event_type_counts(sent_events)
+                response_summary["acceptedEventCount"]=len(accepted_sent_ids)
+                response_summary["acceptedEventTypes"]=self._event_type_counts(
+                    [{"type":kind} for kind,count in accepted_types.items() for _ in range(count)])
+                response_summary["unacceptedEventCount"]=len(set(sent_by_id)-accepted_sent_ids)
                 info_logger("TELEMETRY response | HTTP 200 | %s",response_summary)
                 if not body.get("snapshotError") and isinstance(body.get("positions"),list):
                     positions={}
@@ -507,7 +439,9 @@ class TelemetryPublisher:
                                             for position in body["positions"]),
                     }
                 if isinstance(accepted,list):
-                    with self.lock:self.ack_pending.extend(x for x in accepted_ids)
+                    # Only acknowledge IDs from this exact request. Any event
+                    # omitted by the server remains in the durable outbox.
+                    with self.lock:self.ack_pending.extend(accepted_sent_ids)
                 generation=result.get("historyGeneration") if isinstance(result,dict) else None
                 if generation is not None:
                     self.guard.update_history_generation(generation)
