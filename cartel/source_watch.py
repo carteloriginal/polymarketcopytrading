@@ -45,6 +45,13 @@ class SourceWatch:
                 at,rows=job.result()
                 if bot.c.get('copy_both_outcomes'):rows=bot.api.normalize(rows)
                 if now-at>180:raise ValueError('Targeted source snapshot expired')
+                if not self._confirm_pending_buys(name,at,rows):
+                    # An owner snapshot taken before a confirmed BUY is
+                    # indexed is incomplete for exits. Retry it without
+                    # allowing the missing token to look like a source SELL.
+                    self.failures.add(name)
+                    self.next_at=now+5
+                    continue
                 self.results[name]=(at,rows)
                 # Retain the latest complete targeted read between polling rounds.
                 # Trader sizing must never fetch a full portfolio on the main loop.
@@ -130,6 +137,41 @@ class SourceWatch:
             from .identity import market_condition
             targets={cid for cid,p in positions.items() if name in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))} if bot.c.get('copy_both_outcomes') else set(self.targets)
             self.jobs[self.pool.submit(self.fetch,wallet,sorted({market_condition(c) for c in targets}))]=name
+
+    def _confirm_pending_buys(self,name,stamp,rows):
+        bot=self.bot;wallet=str(dict(bot.traders).get(name,'')).lower()
+        cursors=bot.store.state.get('activity_cursors',{})
+        record=cursors.get(wallet)
+        if not record:return True
+        from .activity_watch import pending_buy_tokens,tracked_source_rows
+        tracked={str(row.get('token') or '') for row in tracked_source_rows(bot,name)}
+        if not tracked:return True
+        by_token={str(row.get('asset') or row.get('token_id') or ''):row for row in rows}
+        pending=dict(record.get('pending',{}));changed=False
+        for event,notice in list(pending.items()):
+            buy_tokens=pending_buy_tokens(notice)&tracked
+            for token in buy_tokens:
+                trade=notice.get('tokens',{}).get(token,{})
+                try:trade_at=float(trade.get('at') or 0.)
+                except (TypeError,ValueError):trade_at=0.
+                position=by_token.get(token)
+                try:position_at=float((position or {}).get('last_event_at') or 0.)
+                except (TypeError,ValueError):position_at=0.
+                if (stamp+1e-6<trade_at or position is None
+                        or position_at+1e-6<trade_at):return False
+                notice=dict(notice);tokens=dict(notice.get('tokens',{}));tokens.pop(token,None)
+                notice['tokens']=tokens
+                notice['buy']=any(str(item.get('side') or '').upper()=='BUY'
+                                  for item in tokens.values() if isinstance(item,dict))
+                if tokens:pending[event]=notice
+                else:pending.pop(event,None)
+                changed=True
+        if changed:
+            updated=dict(record,pending=pending)
+            activity=getattr(bot,'activity_watch',None)
+            if activity and hasattr(activity,'save'):activity.save(wallet,updated)
+            else:bot.store.commit('ACTIVITY_CURSOR',dict(wallet=wallet,record=updated))
+        return True
 
     def _ready_owner(self,name,stamp,rows,counts,errors):
         bot=self.bot;holdings=[(name,rows)]

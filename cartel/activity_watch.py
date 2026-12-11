@@ -49,6 +49,36 @@ def activity_copy_authority(notices):
     return buy_seen,sell_tokens
 
 
+def pending_buy_tokens(notices):
+    """Tokens whose latest queued source activity is BUY."""
+    if isinstance(notices,dict):notices=(notices,)
+    result=set()
+    for notice in notices or ():
+        if not isinstance(notice,dict):continue
+        tokens=notice.get('tokens',{})
+        if not isinstance(tokens,dict):continue
+        result.update(str(token) for token,trade in tokens.items()
+                      if isinstance(trade,dict) and str(trade.get('side') or '').upper()=='BUY')
+    return result
+
+
+def tracked_source_rows(bot,source):
+    """Open lots and submitted BUYs owned by one source trader."""
+    rows=[dict(pos,token=pos.get('token')) for pos in bot.store.opened()
+          if source in ([pos.get('event_source')] if pos.get('event_source')
+                        else pos.get('sources',[]))]
+    for item in bot.pending().values():
+        row=item.get('row',item)
+        if source in ([row.get('event_source')] if row.get('event_source') else row.get('sources',[])):
+            rows.append(dict(row,token=item.get('token') or row.get('token')))
+    for order in bot.store.state.get('live_orders',{}).values():
+        row=order.get('row',{})
+        if (not order.get('done') and order.get('side')=='BUY'
+                and source in ([row.get('event_source')] if row.get('event_source') else row.get('sources',[]))):
+            rows.append(dict(row,token=order.get('token') or row.get('token')))
+    return rows
+
+
 def report_activity_error(bot,message):
     """Surface async activity failures in both the runtime log and dashboard."""
     errors=getattr(bot,'execution_errors',None)
@@ -822,7 +852,14 @@ class ActivityWatch:
                             if has_existing:continue
                             try:
                                 bot.signal_watch.consume((wallet,fresh_event),trader_name,fresh_at,fresh_rows)
-                                if fresh_event not in bot.store.state.get('deferred_cash_entries',{}):
+                                fresh_buy_tokens={str(row.get('asset') or row.get('token_id') or '')
+                                    for row in fresh_rows if row.get('_activity_buy_confirmed')}
+                                copied_fresh_buy=any(
+                                    position.get('event_key')==fresh_event
+                                    and str(position.get('token') or '') in fresh_buy_tokens
+                                    for position in tracked_source_rows(bot,trader_name))
+                                if (fresh_event not in bot.store.state.get('deferred_cash_entries',{})
+                                        and not copied_fresh_buy):
                                     saved=dict(bot.store.state['activity_cursors'][wallet])
                                     notices=dict(saved.get('pending',{}));notices.pop(fresh_event,None)
                                     saved['pending']=notices;self.save(wallet,saved)
@@ -886,20 +923,25 @@ class ActivityWatch:
                     at,rows=result
                     if time.time()-at>60:raise ValueError('Activity snapshot expired')
                     pending=bot.store.state['activity_cursors'][wallet].get('pending',{})
-                    owned_events={p.get('event_key') for p in bot.store.opened() if names[wallet] in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))}
+                    owned_positions=tracked_source_rows(bot,names[wallet])
+                    owned_tokens={str(p.get('token') or ''):p for p in owned_positions}
                     for key,notice in pending.items():
-                        if key not in owned_events:continue
+                        # A copied BUY remains an exit guard until the complete
+                        # owner snapshot actually contains that token at or
+                        # after the confirmed trade. Match by token as well as
+                        # event key: event and market slugs can differ across
+                        # Polymarket activity and positions endpoints.
                         for token,trade in notice.get('tokens',{}).items():
+                            if str(trade.get('side') or '').upper()!='BUY':continue
+                            owned=owned_tokens.get(str(token))
+                            if owned is None:continue
                             position=next((p for p in rows if str(p['asset'])==token),None)
                             try:position_event_at=float((position or {}).get('last_event_at') or 0)
                             except (TypeError,ValueError):position_event_at=0.
-                            if position and position_event_at<float(trade.get('at') or 0):
-                                raise ActivitySnapshotNotReady(key,token,trade['at'],
+                            if position is None or position_event_at<float(trade.get('at') or 0):
+                                raise ActivitySnapshotNotReady(owned.get('event_key') or key,token,trade['at'],
                                     position_event_at,
                                     'positions API has not indexed the activity trade')
-                            if trade['side']=='BUY' and position is None:
-                                raise ActivitySnapshotNotReady(key,token,trade['at'],0,
-                                    'bought position is not indexed yet')
                     if bot.c.get('copy_both_outcomes'):rows=bot.api.normalize(rows)
                     bot.trader_source_snapshots=getattr(bot,'trader_source_snapshots',{})
                     bot.trader_source_snapshots[wallet]=(at,rows)
@@ -931,7 +973,24 @@ class ActivityWatch:
                 if kind not in ('poll','history','recovery'):
                     record=dict(bot.store.state['activity_cursors'][wallet]);pending=dict(record.get('pending',{}))
                     for key,value in list(pending.items()):
-                        if not retry_audit and (key==event or (kind=='snapshot' and any(p.get('event_key')==key and names[wallet] in p.get('sources',[]) for p in bot.store.state['positions'].values()))) and value['at']<=end:pending.pop(key)
+                        if retry_audit or value['at']>end:continue
+                        if kind=='snapshot':
+                            open_owned=tracked_source_rows(bot,names[wallet])
+                            observed_tokens={str(p.get('token') or '') for p in open_owned}
+                            if pending_buy_tokens(value)&observed_tokens:
+                                pending.pop(key);continue
+                            if any(p.get('event_key')==key for p in open_owned):
+                                pending.pop(key)
+                        elif kind=='event_snapshot':
+                            observed_tokens={str(p.get('token') or '')
+                                for p in tracked_source_rows(bot,names[wallet])}
+                            if pending_buy_tokens(value)&observed_tokens:continue
+                            if key==event:pending.pop(key)
+                        elif (key==event and
+                              not (pending_buy_tokens(value)&{
+                                  str(p.get('token') or '')
+                                  for p in tracked_source_rows(bot,names[wallet])})):
+                            pending.pop(key)
                     record['pending']=pending;self.save(wallet,record)
             except Exception as exc:
                 from .requests import LocalBudgetBusy
@@ -1036,6 +1095,11 @@ class ActivityWatch:
                     cursors[wallet]=record
                     continue
                 held=any(p.get('event_key')==event and name in ([p['event_source']] if p.get('event_source') else p.get('sources',[])) for p in bot.store.opened())
+                submitted=any(not order.get('done') and order.get('side')=='BUY'
+                    and order.get('row',{}).get('event_key')==event
+                    and name in order.get('row',{}).get('sources',[])
+                    for order in bot.store.state.get('live_orders',{}).values())
+                if submitted and not held:continue
                 # Replay the confirmed trades for this event. A wallet-wide
                 # positions snapshot is slower and can lag the very BUY/SELL
                 # that already arrived through the activity feed.
