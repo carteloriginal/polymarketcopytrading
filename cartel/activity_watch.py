@@ -232,6 +232,9 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
         # timed-out cash entry permanently blocked.
         proof_at=(max(float(r['timestamp']) for r in fresh_buys) if fresh_buys
                   else max(float(r['timestamp']) for r in fresh_trades))
+        fresh_buy_keys={(str(r.get('condition_id') or r.get('conditionId') or ''),
+                         str(r.get('token_id') or r.get('asset') or ''))
+                        for r in fresh_buys}
         by_condition={str(m.get('conditionId')):m for m in markets}
         inventory={}
         for trade in sorted(history,key=lambda r:float(r['timestamp'])):
@@ -290,7 +293,8 @@ def _audit_event_activity(wallet,event,started,*,require_fresh_buy):
                 question=market.get('question') or market.get('title') or '',
                 outcome=trade.get('outcome') or '',slug=trade.get('slug') or market.get('slug') or '',
                 proxyWallet=wallet,last_event_at=slot['at'],_activity_last_buy_at=slot['last_buy_at'],_event_key=event,
-                _event_market_group=event,_signal_event_match=True,_source_activity_only=True))
+                _event_market_group=event,_signal_event_match=True,_source_activity_only=True,
+                _activity_buy_confirmed=(condition,token) in fresh_buy_keys))
         basket_legs=[dict(condition=p['conditionId'],token=p['asset']) for p in positions]
         for row in positions:row['_event_legs']=basket_legs
         # Return the feed's latest timestamp even when a rapid source exit
@@ -566,7 +570,7 @@ class ActivityWatch:
                 proxyWallet=wallet,last_event_at=max(float(row['timestamp']) for row,_,_ in valid),
                 _activity_last_buy_at=max(float(row['timestamp']) for row,_,_ in valid),
                 _event_key=event,_event_market_group=event,_signal_event_match=True,
-                _source_activity_only=True))
+                _source_activity_only=True,_activity_buy_confirmed=True))
         entries=[]
         for event,positions in fast_entries.items():
             legs=[dict(condition=row['conditionId'],token=row['asset']) for row in positions]

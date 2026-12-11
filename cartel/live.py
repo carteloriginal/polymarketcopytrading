@@ -1241,7 +1241,8 @@ class LiveCopier(Copier):
         if any(o.get('no_match') and o.get('row',{}).get('event_key')==key
                and o.get('retry_at',0)>time.time() for o in self.store.state.get('live_orders',{}).values()):
             defer('event_retry_backoff');return
-        strict=bool(self.c.get('preserve_source_coverage'))
+        activity_leg_reentry=(len(rows)==1 and rows[0].get('confirmed_activity_reentry'))
+        strict=bool(self.c.get('preserve_source_coverage')) and not activity_leg_reentry
         self._basket_source_snapshot=None
         if not all(self.entry_row_allowed(r) for r in rows):
             defer('event_entry_not_allowed');return

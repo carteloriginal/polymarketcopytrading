@@ -3,6 +3,33 @@ import copy
 import time
 
 
+def confirmed_activity_reentry(state,condition,token,source_rows):
+    """True when a confirmed source BUY needs a new local lot for this token."""
+    pos=state.get('positions',{}).get(condition)
+    if pos and pos.get('status')=='open':return False
+    rows=[row for row in source_rows if str(row.get('asset') or '')==str(token)
+          and row.get('_source_activity_only')]
+    if not rows:return False
+    if not pos:return any(row.get('_activity_buy_confirmed') for row in rows)
+    if pos.get('status')!='sold' or str(pos.get('token') or '')!=str(token):return False
+    if pos.get('sale_reason') not in ('source exit','source partial exit',
+                                      'event budget rebalance',
+                                      'event combination incomplete; unwind'):
+        return False
+    try:
+        closed_at=max(float(pos.get(field) or 0.) for field in
+                      ('sold_at','settled_at','closed_at','account_reconciled_at'))
+    except (TypeError,ValueError):
+        return False
+    if closed_at<=0:return False
+    buys=[]
+    for row in rows:
+        try:buys.append(float(row.get('_activity_last_buy_at') or 0.))
+        except (TypeError,ValueError):continue
+    return bool(any(row.get('_activity_buy_confirmed') for row in rows)
+                and buys and max(buys)>closed_at+1e-6)
+
+
 def log_event_incomplete(bot,key,stage,reason,*,seed=None,condition=None,token=None,
                          required=None,groups=None,candidates=None,checks=None,extra=None):
     """Persist a bounded, deduplicated explanation for a refused live basket."""
@@ -435,6 +462,17 @@ def enter_event(bot,seed,candidates,groups,counts):
         if any(b['event_key']==key and b['status'] not in ('complete','aborted') for b in state.get('event_orders',{}).values()):
             counts['event_awaiting_execution']+=1
             return True
+        # A confirmed BUY after this bot sold the same token is a fresh
+        # position entry. Rebuild its target from the source's full current
+        # token quantity; do not require unrelated sibling positions to make
+        # a complete event basket before copying it.
+        seed_condition=seed.get('condition')
+        seed_token=str(seed.get('token') or '')
+        seed_sources=groups.get(seed_condition,[])
+        activity_reentry=confirmed_activity_reentry(state,seed_condition,seed_token,seed_sources)
+        if activity_reentry:
+            groups={seed_condition:[dict(p,_event_legs=[dict(condition=seed_condition,
+                token=seed_token)]) for p in seed_sources if str(p.get('asset') or '')==seed_token]}
         ps=groups.get(seed['condition'],[])
         if not ps:return blocked('event_incomplete','seed_source_positions_missing','source_snapshot_check',seed.get('condition'),seed.get('token'),checks={'seedPositions':False})
         # Refresh the seed's complete source portfolio requirements, not a list
@@ -516,8 +554,10 @@ def enter_event(bot,seed,candidates,groups,counts):
                                 and source_qty>.05
                                 and key not in state.get('manual_event_exits',{}))
             rotating=bool(pos and pos['status']=='sold' and pos.get('rotation_token')==r['token'] and pos.get('sale_reason') in ('source exit','source partial exit','event budget rebalance'))
-            source_reentry=bool(pos and pos['status']=='sold' and pos.get('sale_reason') in ('source exit','source partial exit','event budget rebalance')
-                                and event_c['_continuing_event'] and source_qty>.05
+            confirmed_reentry=bool(activity_reentry and cid==seed_condition and
+                                   pos and pos.get('status')=='sold')
+            source_reentry=bool(pos and pos['status']=='sold' and pos.get('sale_reason') in ('source exit','source partial exit','event budget rebalance','event combination incomplete; unwind')
+                                and (event_c['_continuing_event'] or confirmed_reentry) and source_qty>.05
                                 and key not in state.get('manual_event_exits',{}))
             rotating=rotating or source_reentry or unwind_reentry
             if pos:
@@ -566,6 +606,8 @@ def enter_event(bot,seed,candidates,groups,counts):
             row['source_trade_confirmed']=bool(sources) and all(
                 p.get('_source_activity_only') and p.get('_activity_last_buy_at')
                 for p in sources)
+            if activity_reentry and cid==seed_condition:
+                row['confirmed_activity_reentry']=True
             if strict:row['basket_source']=basket_source
             if rotating:row['rotation']=True
             if adding:row['source_add_sizes']={leader:source_qty}

@@ -1422,13 +1422,15 @@ class Copier:
     def execute_event(self,rows,key,adding=False):
         if not all(self.entry_row_allowed(r) for r in rows):return
         gate=self.c.get('_fresh_entries')
-        if gate and not self.active_event({'event_key':key}):
+        confirmed_activity=bool(rows) and all(r.get('source_trade_confirmed') for r in rows)
+        if gate and not confirmed_activity and not self.active_event({'event_key':key}):
             names={n for r in rows for n in r.get('sources',[])}
             if not names or not all(gate.recheck(self.api,dict(self.traders).get(n),key) for n in names):return
         if self.available_cash()+1e-8<sum(r['entry_budget'] for r in rows):
             self.active_event_balance_wait=True
             return
-        if self.c.get('preserve_source_coverage'):
+        activity_leg_reentry=(len(rows)==1 and rows[0].get('confirmed_activity_reentry'))
+        if self.c.get('preserve_source_coverage') and not activity_leg_reentry:
             if sum(r['debit'] for r in rows)>self.available_cash()+1e-8:
                 self.active_event_balance_wait=True
                 return
@@ -2870,7 +2872,7 @@ def render(store, c, status, page=0, height=None, width=140, color=False, hyperl
     lines.insert(2,'')
     stats_start=len(lines)
     lines.append('')
-    lines.append(line(('  ver. 2.14.64',DARK_GREY)))
+    lines.append(line(('  ver. 2.14.65',DARK_GREY)))
     lines.append('')
     guard=c.get('_license_guard')
     runtime_status=guard.runtime_status() if guard and hasattr(guard,'runtime_status') else ''

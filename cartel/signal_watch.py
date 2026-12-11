@@ -856,7 +856,13 @@ class SignalWatch:
         for cid,ps in groups.items():fast[cid]=(at,ps)
         bot.fast_source_groups=fast
         if hasattr(bot,'groups'):bot.groups.update(groups)
-        seed=candidates[0][0]
+        # Prefer a token with a confirmed fresh BUY and no matching open local
+        # lot. This lets enter_event rebuild that token's full source target,
+        # instead of selecting an unrelated event sibling as the basket seed.
+        from .events import confirmed_activity_reentry
+        reentry_seed=next((row for row,_,source_rows in candidates
+            if confirmed_activity_reentry(bot.store.state,row.get('condition'),row.get('token'),source_rows)),None)
+        seed=reentry_seed or candidates[0][0]
         bot.announce_market(dict(seed,event_key=event))
         if any(b.get('event_key')==event and b['status'] not in ('complete','aborted') for b in bot.store.state.get('event_orders',{}).values()):self.record(signal,'orders_pending');return
         counts=collections.Counter()
