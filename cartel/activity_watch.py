@@ -29,6 +29,26 @@ class ActivitySnapshotNotReady(RuntimeError):
         self.reason=str(reason)
 
 
+def activity_copy_authority(notices):
+    """Return whether a notice contains BUYs and tokens with confirmed SELLs.
+
+    A BUY activity can authorize an entry, but it must never authorize an exit
+    when an event-scoped position read temporarily omits the newly bought leg.
+    """
+    if isinstance(notices,dict):notices=(notices,)
+    buy_seen=False;sell_tokens=set()
+    for notice in notices or ():
+        if not isinstance(notice,dict):continue
+        trades=notice.get('tokens',{})
+        if not isinstance(trades,dict):continue
+        for token,trade in trades.items():
+            if not isinstance(trade,dict):continue
+            side=str(trade.get('side') or '').upper()
+            if side=='BUY':buy_seen=True
+            elif side=='SELL':sell_tokens.add(str(token))
+    return buy_seen,sell_tokens
+
+
 def report_activity_error(bot,message):
     """Surface async activity failures in both the runtime log and dashboard."""
     errors=getattr(bot,'execution_errors',None)
@@ -838,8 +858,12 @@ class ActivityWatch:
                     owned={p['condition'] for p in bot.store.opened()
                            if p.get('event_key')==event and
                            names[wallet] in ([p['event_source']] if p.get('event_source') else p.get('sources',[]))}
-                    if owned:
-                        bot._confirmed_activity_tokens={str(token) for token in notice.get('tokens',{})}
+                    has_buy_activity,confirmed_sell_tokens=activity_copy_authority(notice)
+                    if owned and not has_buy_activity:
+                        # This is an event-scoped read, not a complete owner
+                        # snapshot. After a BUY, a lagging/empty result must
+                        # not be interpreted by _follow_sources as a full exit.
+                        bot._confirmed_activity_tokens=confirmed_sell_tokens
                         try:
                             bot._follow_sources([(names[wallet],rows)],{},counts,errors,
                                 only_conditions=owned,snapshot_at=at,event_keys=event_keys)
@@ -877,7 +901,7 @@ class ActivityWatch:
                     bot.trader_source_snapshots[wallet]=(at,rows)
                     # Complete owner snapshot: siblings and exits are all present.
                     counts=collections.Counter();errors=[]
-                    bot._confirmed_activity_tokens={token for notice in pending.values() for token in notice.get('tokens',{})}
+                    _,bot._confirmed_activity_tokens=activity_copy_authority(pending.values())
                     try:bot.source_watch._ready_owner(names[wallet],at,rows,counts,errors)
                     finally:bot._confirmed_activity_tokens=set()
                     for error in errors:getattr(bot,'error_logger',lambda _:None)(error)
